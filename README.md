@@ -12,6 +12,7 @@ To learn more about the upward mobility framework, please read:
 To learn more about the data, please read:
 
 -   [Mobility metrics Urban Institute Data Catalog page](https://datacatalog.urban.org/dataset/mobility-metrics-data-upward-mobility-framework)
+-   [Mobility metrics predictor notes](documentation/all-predictor-notes.md)
 -   [Mobility metrics data dictionary](https://ui-research.github.io/mobility-from-poverty-dictionary/)
 -   [Mobility metrics methodological notes](https://github.com/UI-Research/mobility-from-poverty/blob/main/documentation/overview.md)
 
@@ -146,8 +147,11 @@ Multi-year files are available for both places and counties. The section below d
 
 # Project Organization
 
--   Each predictor has its own directory. The name of the directory contains lower case letters, numbers, and hyphens. Do not include spaces.
--   The [overview documentation file](https://github.com/UI-Research/mobility-from-poverty/blob/main/documentation/overview.md) includes information about the metrics. It should contain clear instructions for running the code. It should contain a brief list of the assumptions and methodology used to create each metric.
+-   Each predictor should have its own directory. The name of the directory should only contain lower case letters, numbers, and hyphens. Do not include spaces.
+-   Each predictor folder has a `predictor-notes.md` that documents the metric: years, sources, crosswalks, key methodological decisions, data quality flags, missing values, and comparability across years. It follows the template in `.github/predictor-notes-template.md`. **Update it in the same PR as any metric update:**
+    1.  Ask an LLM to update `predictor-notes.md` from the code in the folder. The Methodology section should describe key methodological decisions, not restate the code step by step.
+    2.  Review the changes and add anything you learned during the update that isn't in the code.
+    3.  Set `last_updated` to today's date and your name.
 -   Avoid absolute file paths, meaning code should never reference a folder that exists outside of this repository. If using R, use `.Rproj`. If using Stata, use projects. Otherwise, set the working directory. This ensures that the code is portable.
 -   **Only add final metric data to the repository.** Each sub-folder should contain a `data/` folder for intermediate data files. The `data/` folder should be added to the `.gitignore`. The final metric data should be added to the GitHub repository.
 -   If possible, download your data with code or pull your data from an API with code.
