@@ -1,0 +1,801 @@
+---
+title: "Place-Level Voter Turnout 2024"
+author: "Vincent Pancini and Aaron R. Williams"
+date: now
+date-format: "MMMM D, YYYY HH:mm"
+format:
+  html:
+    number-sections: false
+    embed-resources: true
+    code-fold: show
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    css: ../99_construct-database/www/web_report.css
+    include-in-header:
+      text: |
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Lato" />
+execute:
+  warning: false
+  message: false
+  fig-width: 12
+  fig-height: 8
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+#| label: setup
+
+options(scipen = 999)
+
+library(tidyverse)
+library(urbnthemes)
+library(sf)
+library(tigris)
+library(areal)
+library(here)
+
+set_urbn_defaults(style = "print")
+
+```
+
+# 1. Numerator
+
+## NYTimes Turnout Data
+
+### Read Turnout Data
+
+2024 Precinct-Level Election Results/Shapefile and Census Place Shapefile
+
+The [US Elections Lab of University of Florida/Wichita State University](https://election.lab.ufl.edu/precinct-data/) started putting their precinct-level data behind a paywall in 2022. We use the 2024 precinct-level Presidential election results and shapefile from The New York Times ([data here](https://github.com/nytimes/presidential-precinct-map-2024)). The New York Times collected and standardized precinct-level results and joined them to precinct boundaries. The national file includes `votes_total`, which is the total number of votes in the precinct including third-party candidates and write-ins when available. 
+
+The data are a work in progress and have several caveats that matter for this analysis:
+
+* Alaska is not included because absentee, early, and provisional votes are reported district-wide. 
+* In Oklahoma and South Dakota, counties that reported absentee votes countywide are dropped. In Arkansas (Phillips County) and Mississippi (Issaquena County), results could not be joined to precinct shapes. 
+* Connecticut, Maine, New Hampshire, Rhode Island, and Vermont are reported at the township level. 
+* Alabama, Idaho, Louisiana, Missouri, and Virginia report some votes at the county level. The Times allocated these votes to precincts using models.
+* Some precinct boundaries are approximated with voter file data when official boundaries were not available. The Times warns that spatial joins with these precincts are "likely to yield less-than-ideal output". The variable `official_boundary` flags these precincts. 
+
+First, we download the national precinct-level TopoJSON file. 
+
+```{r}
+#| label: download-nyt-data
+
+nyt_directory <- here::here("21_political-participation", "data", "nyt")
+
+nyt_file <- here::here(nyt_directory, "precincts-with-results.topojson.gz")
+
+# mode = "wb" keeps the file valid; the file is almost 200 MB
+if (!file.exists(nyt_file)) {
+  
+  options(timeout = 3600)
+  
+  download.file(
+    url = "https://int.nyt.com/newsgraphics/elections/map-data/2024/national/precincts-with-results.topojson.gz",
+    destfile = nyt_file, 
+    mode = "wb"
+  )
+  
+}
+
+```
+
+Next, we read the precinct shapes and results. The TopoJSON file doesn't include a coordinate reference system but TopoJSON uses longitude and latitude (EPSG:4326). We transform the data to the same projection used for the place shapefiles. We rename the New York Times `votes_total` to `total_votes`, keep the state postal abbreviation and the boundary flag, and create a unique `precinct_id` for the interpolation.
+
+```{r}
+#| label: read-precincts
+
+precincts <- st_read(
+  dsn = paste0("/vsigzip/", nyt_file), 
+  quiet = TRUE
+)
+
+# The NYTimes repo does not state the EPSG code. This is a reaonable guess.
+st_crs(precincts) <- 4326
+
+# transform to the place EPSG and drop variables
+precincts <- precincts |>
+  st_transform(crs = 5070) |>
+  transmute(
+    precinct_id = row_number(),
+    state_po = state,
+    total_votes = votes_total,
+    official_boundary,
+    precinct_geoid = GEOID
+  )
+
+```
+
+The total number of votes in the precinct data is about one million fewer than the national total from MIT Election Data and Science Lab and Wikipedia (see voter-turnout-2024.html).
+
+Most of this comes from the exclusion of Alaska and the counties without usable precinct results. We compare the data by state below. todo(aaron): review
+
+```{r}
+#| label: compare-votes
+
+precincts |>
+  st_drop_geometry() |>
+  summarize(total_votes = sum(total_votes))
+
+precincts |>
+  st_drop_geometry() |>
+  count(official_boundary)
+
+```
+
+### Clean Turnout Data
+
+Many of the precinct geometries are invalid. For example, some polygons have self-intersections. `aw_interpolate()` and the other `library(areal)` functions do not work with invalid geometries.
+
+```{r}
+#| label: invalid-geoms
+
+invalid_precincts <- !st_is_valid(precincts)
+
+sum(invalid_precincts)
+
+mean(invalid_precincts)
+
+```
+
+We make the geometries valid. `st_make_valid()` can return a `GEOMETRYCOLLECTION` if it fixes a polygon by adding a line or a point. We keep only the polygon parts and combine them into one feature so that each precinct stays one row. 
+
+```{r}
+#| label: make-valid
+
+precincts <- st_make_valid(precincts)
+
+# a collection is a mixture of geometry types
+is_collection <- st_geometry_type(precincts) == "GEOMETRYCOLLECTION"
+
+# fix collections
+precincts_fixed <- precincts[is_collection, ] |>
+  st_collection_extract(type = "POLYGON") |>
+  group_by(precinct_id, state_po, total_votes, official_boundary, precinct_geoid) |>
+  summarize(.groups = "drop")
+
+# combine the correct and fixed rows
+precincts <- bind_rows(
+  precincts[!is_collection, ],
+   precincts_fixed
+)
+
+stopifnot(!anyDuplicated(precincts$precinct_id))
+
+rm(is_collection, precincts_fixed)
+
+```
+
+### Evaluate Turnout Data
+
+#### Compare with MIT
+
+We compare the precinct-level votes by state to the county-level votes from the MIT Election Data and Science Lab. See `voter-turnout-2024.qmd` for how to download the MIT data. MIT's 2000-2024 file must be downloaded manually if it doesn't exist. 
+
+```{r}
+#| label: compare-mit-state
+
+mit_data <- here::here("21_political-participation", 
+                       "data",
+                       "mit", 
+                       "countypres_2000-2024.csv")
+
+stopifnot(file.exists(mit_data))
+
+# totalvotes avoids double counting vote-mode rows
+mit_state <- read_csv(mit_data) |>
+  filter(year == 2024) |>
+  distinct(state_po, county_name, county_fips, totalvotes) |>
+  group_by(state_po) |>
+  summarize(mit_votes = sum(totalvotes))
+
+nyt_state <- precincts |>
+  st_drop_geometry() |>
+  group_by(state_po) |>
+  summarize(nyt_votes = sum(total_votes))
+
+full_join(mit_state, nyt_state, by = "state_po") |>
+  mutate(ratio = nyt_votes / mit_votes) |>
+  arrange(ratio) |>
+  print(n = Inf)
+
+```
+
+## Shapefiles
+
+### Load Shapefiles
+
+Load the census place shapefiles from `library(tigris)` and filter down to our 486 cities. 
+
+```{r}
+#| label: read-places
+
+# 50 states and DC
+state_fips <- tigris::fips_codes |>
+  filter(state_code < "57") |>
+  distinct(state_code) |>
+  pull(state_code)
+
+read_places <- function(fips) {
+  
+  tigris::places(state = fips,
+                 cb = TRUE,
+                 year = 2024,
+                 progress_bar = FALSE) |>
+    select(GEOID, geometry) |>
+    sf::st_transform(crs = 5070)
+  
+}
+
+places <- map_df(state_fips, read_places)
+
+# Read in our 486 places for 2024 and join shapefiles
+my_places <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) |>
+  filter(year == 2024) |>
+  mutate(GEOID = str_c(state, place)) |>
+  left_join(y = places, by = "GEOID") |>
+  st_as_sf()
+
+```
+
+## Interpolation
+
+### Interpolate
+
+We use areal interpolation to estimate the number of votes in each place. We manually interpolate instead of calling `aw_interpolate()` so we can use the weights to construct quality variables. An example of areal interpolation using these steps is available [here](https://cran.r-project.org/web/packages/areal/vignettes/areal-weighted-interpolation.html). 
+
+```{r}
+#| label: interpolation
+
+# cut the precincts by place boundaries
+int <- aw_intersect(
+  .data = my_places,
+  source = precincts, 
+  areaVar = "area"
+)
+
+# calculate total area of each precinct within each place
+tot <- aw_total(
+  .data = int,
+  source = precincts, 
+  id = precinct_id, 
+  areaVar = "area", 
+  totalVar = "totalArea",
+  type = "extensive", 
+  weight = "total"
+)
+
+# share of each precinct's area in a place
+weight <- aw_weight(
+  .data =  tot,
+  areaVar = "area", 
+  totalVar = "totalArea", 
+  areaWeight = "areaWeight"
+) 
+
+# full area of each place
+place_area <- my_places |>
+  mutate(place_area = as.numeric(st_area(geometry))) |>
+  st_drop_geometry() |>
+  select(GEOID, place_area)
+
+# combine and clean up the interpolation
+result <- weight |>
+  st_drop_geometry() |>
+  mutate(
+    covered_area = as.numeric(area),
+    total_votes = total_votes * areaWeight,
+    generated_votes = if_else(official_boundary, 0, total_votes)
+  ) |>
+  group_by(state, place, state_name, place_name, GEOID) |>
+  mutate(weight = total_votes / sum(total_votes)) |>
+  summarize(
+    generated_share = sum(generated_votes) / sum(total_votes),
+    total_votes = sum(total_votes),
+    messiness = weighted.mean(
+      x = 0.5 - abs(areaWeight - 0.5), 
+      w = weight
+    ),
+    covered_area = sum(covered_area),
+    .groups = "drop"
+  ) |>
+  left_join(place_area, by = "GEOID") |>
+  mutate(coverage = covered_area / place_area) |>
+  select(-covered_area, -place_area)
+
+rm(int, tot, weight, place_area)
+
+```
+
+Anchorage, Alaska is the only place without any precinct data and it is missing from `result`. 
+
+```{r}
+#| label: missing-places
+
+anti_join(my_places, result, by = "GEOID") |>
+  st_drop_geometry() |>
+  select(state_name, place_name)
+
+```
+
+### Place Coverage and Messiness
+
+`coverage` is the proportion of each place's area that intersects with a precinct. Some of the places have less than 100% coverage because the place shapes include water and the precinct shapes do not include water. Places in Oklahoma have very low coverage because the Times dropped counties that reported absentee votes countywide. 
+
+```{r}
+#| label: place-coverage
+
+summary(result$coverage)
+
+result |>
+  arrange(coverage) |>
+  select(place_name, state_name, total_votes, messiness, coverage) |>
+  print(n = 30)
+
+```
+
+`messiness` is a vote-weighted average of how uncertain the precinct to place crosswalk is. Ideally, precincts are either perfectly inside or outside a place. `messiness` is higher when the area of the precinct is closer to 50% inside/outside the place.
+
+```{r}
+summary(result$messiness)
+
+result |>
+  arrange(desc(messiness)) |>
+  select(place_name, state_name, total_votes, messiness, coverage) |>
+  print(n = 30)
+
+```
+
+```{r}
+#| label: map-trouble-function
+
+map_trouble <- function(place_id) {
+  
+  place <- filter(my_places, GEOID == place_id)
+  
+  intersections <- st_intersects(precincts, place)
+  
+  precincts <- precincts[lengths(intersections) > 0, ]
+  
+  ggplot() +
+    geom_sf(data = precincts,
+            fill = "#1696d2",
+            alpha = 0.3) +
+    geom_sf(data = place,
+            alpha = 0.3, 
+            fill = "red") +
+    labs(
+      title = paste0(place$place_name, "(", place_id, ")"),
+      subtitle = "Precincts in blue; places in red"
+    )
+
+}
+
+```
+
+```{r}
+#| label: map-low-coverage
+
+map_trouble("4075000")
+map_trouble("4055000")
+map_trouble("4009050")
+map_trouble("4023200")
+map_trouble("0485540")
+
+```
+
+The number of votes is much too small in places that have less than half of their area covered. We will not calculate turnout for these places. 
+
+```{r}
+#| label: drop-low-coverage
+
+result <- result |>
+  mutate(total_votes = if_else(coverage < 0.5, NA_real_, total_votes))
+
+filter(result, is.na(total_votes)) |>
+  select(place_name, state_name, coverage)
+
+```
+
+## Quality Checks
+
+### Compare Places with Independent Cities and Counties
+
+There are a few independent cities and counties in our data set. In these cases, the census place perfectly matches a county and we can pull the county results and compare them to the interpolated place results.
+
+```{r}
+#| label: compare-independent-cities
+
+# pull county results; totalvotes avoids double counting vote-mode rows
+mit <- read_csv(mit_data) |>
+  filter(year == 2024) |>
+  distinct(county_fips, totalvotes) |>
+  mutate(county_fips = str_pad(county_fips, width = 5, side = "left", pad = "0")) |>
+  rename(votes = totalvotes)
+
+# pull crosswalk to make join possible
+place_to_county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) |>
+  filter(year == 2024) |>
+  select(state, county, county_name)
+
+# join data
+independent_results <- result |>
+  left_join(place_to_county, by = c("state", "place_name" = "county_name")) |>
+  filter(!is.na(county)) |>
+  mutate(county_fips = paste0(state, county)) |>
+  left_join(mit, by = "county_fips")
+
+# compare data
+independent_results |>
+  ggplot(aes(votes, total_votes)) +
+  geom_abline() +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "The interpolated results approximately match the reported results", 
+    x = "mit_votes",
+    y = "nyt_votes"
+  ) +
+  coord_equal() +
+  scatter_grid()
+
+```
+
+# 2. Denominator
+
+The denominator for the analysis should be the total age-eligible citizen population ([data here](https://www.census.gov/programs-surveys/decennial-census/about/voting-rights/cvap.html))
+
+The US Census Bureau creates a special tabulation of the 2020-2024 ACS that includes estimates of the total number of United States citizens 18 years of age or older. They report estimates for counties, places, and other geographic areas, and for subgroups within those areas. 
+
+If the data are not downloaded, then we download and unzip the data.
+
+```{r}
+#| label: download-cvap
+
+cvap_zip <- here::here("21_political-participation",
+                       "data",
+                       "CVAP_2020-2024_ACS_csv_files.zip")
+
+cvap_data <- here::here("21_political-participation",
+                        "data",
+                        "CVAP_2020-2024_ACS_csv_files")
+
+if (!file.exists(cvap_data)) {
+
+  download.file(url = "https://www2.census.gov/programs-surveys/decennial/rdo/datasets/2024/2024-cvap/CVAP_2020-2024_ACS_csv_files.zip",
+                destfile = cvap_zip)
+
+  unzip(zipfile = cvap_zip,
+        exdir = cvap_data)
+
+  file.remove(cvap_zip)
+
+}
+
+```
+
+Next, we load and clean the data. The variable of interest is `cvap_est`.
+
+> cvap_est: The rounded estimate of the total number of United States citizens 18 years of age or older for that geographic area and group.
+
+```{r}
+#| label: load-cvap
+
+cvap <- read_csv(here::here("21_political-participation", 
+                            "data",
+                            "CVAP_2020-2024_ACS_csv_files", 
+                            "Place.csv"))
+
+cvap <- cvap |>
+  tidylog::filter(lntitle == "Total") |>
+  select(-lntitle, -lnnumber)
+
+cvap <- cvap |>
+  mutate(state = str_sub(string = geoid, start = 10, end = 11),
+         place = str_sub(string = geoid, start = -5, end = -1),
+         GEOID = str_c(state, place))
+
+cvap <- cvap |>
+  tidylog::filter(state != "72") |> #Drop Puerto Rico
+  select(state, 
+         place, 
+         GEOID,
+         cvap = cvap_est,
+         cvap_moe)
+
+```
+
+# 3. Combine and calculate turnout
+
+We combine the data. The join works for all places in `result`.
+
+```{r}
+#| label: join-nyt-cvap
+
+joined_data <- left_join(
+  result, 
+  cvap, 
+  by = c("GEOID", "state", "place")
+)
+
+stopifnot(!anyNA(joined_data$cvap))
+
+```
+
+We calculate turnout and the coefficient of variation for the CVAP estimate. 
+
+```{r}
+#| label: calculate-turnout
+
+joined_data <- joined_data |>
+  mutate(share_election_turnout = total_votes / cvap) |>
+  mutate(cv = (cvap_moe / 1.645) / cvap)
+
+```
+
+No observations have voter turnout above `1`.
+
+```{r}
+#| label: view-turnout
+
+joined_data |>
+  ggplot(aes(cvap, total_votes)) +
+  geom_abline() +
+  geom_point(alpha = 0.2) +
+  scatter_grid()
+
+joined_data |>
+  filter(total_votes > cvap)
+
+```
+
+**Check:** Is voter turnout bounded by 0 and 1 inclusive
+
+```{r}
+stopifnot(
+  max(joined_data$share_election_turnout, na.rm = TRUE) <= 1
+)
+
+stopifnot(
+  min(joined_data$share_election_turnout, na.rm = TRUE) >= 0
+)
+
+```
+
+```{r}
+joined_data |>
+  ggplot(aes(total_votes, share_election_turnout)) +
+  geom_point(alpha = 0.1) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between Turnout and Votes")
+
+joined_data |>
+  ggplot(aes(cvap, share_election_turnout)) +
+  geom_point(alpha = 0.1) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between CVAP and Votes")
+
+```
+
+# 4. Quality flags
+
+We consider three dimensions when evaluating the quality of the constructed metric. 
+
+1. The precision of the denominator. 
+2. The process used to create the precinct data.
+3. The quality of the areal interpolation. 
+
+## 1. The precision of the denominator
+
+Sampling error in the denominator is definitely a concern for small places. We flag cases with high and very high coefficients of variation in the denominator. 
+
+* `1` No issue
+* `2` CV >= 0.05
+* `3` CV >= 0.15
+
+There isn't much consensus on critical values for coefficients of variation. We use `0.15` because it is mentioned [A Compass for Understanding and Using American Community Survey Data](https://www.census.gov/content/dam/Census/library/publications/2009/acs/ACSstateLocal.pdf).
+
+>  While there is no hard-and-fast rule, for the purposes of this handbook, estimates with CVs of more than 15 percent are considered cause for caution when interpreting patterns in the data.
+
+If anything, a stricter threshold is necessary because the estimates are used in denominators. Thus, we use `0.05` for a `2`. 
+
+```{r}
+#| label: add-quality
+
+joined_data <- joined_data |>
+  mutate(
+    denominator_quality = case_when(
+      is.na(share_election_turnout) ~ NA_real_,
+      cv >= 0.15 ~ 3,
+      cv >= 0.05 ~ 2,
+      TRUE ~ 1
+    )
+  )
+
+```
+
+## 2. The process used to create the precinct data
+
+Alabama, Idaho, Louisiana, and Missouri report absentee votes by county or parish. The New York Times used models to allocate these votes to precincts. We downgrade observations from these states to `2`. 
+
+```{r}
+# Virginia (51) is not flagged: only provisional votes were allocated, in proportion to precinct results
+joined_data <- joined_data |>
+  mutate(
+    allocation_quality = 
+      if_else(
+        condition = state %in% c("01", "16", "22", "29"),
+        true = 2,
+        false = 1
+      )
+    )
+
+```
+
+## 3. The quality of the areal interpolation
+
+The quality of the numerator depends on how well the precincts line up with the places and on how well the precinct boundaries are known. 
+
+We calculated a messiness measure during the areal interpolation. Precincts that mostly or barely intersect a place are ideal because the assumption of an evenly distributed population matters the least. A precinct that is only half inside a place is concerning. 
+
+`areaWeight` is bounded by zero and one. First, we calculate `0.5 - abs(areaWeight - 0.5)`. This gives the distance from `areaWeight` to the closer of `0` or `1`. We then calculate a weighted average of these values to calculate `messiness`. 
+
+* `1` = messiness < 0.05
+* `2` = messiness < 0.1
+* `3` = messiness >= 0.1
+
+We also calculated the share of votes in each place that come from precincts with approximated boundaries (`generated_share`). 
+
+* `1` = generated_share < 0.25
+* `2` = generated_share < 0.75
+* `3` = generated_share >= 0.75
+
+Finally, `coverage` is the share of each place's area that intersects a precinct. Votes are not scaled up for uncovered area, so turnout is understated when coverage is low. Some of the missing area is water, so small gaps are expected. Places with coverage below 0.5 already have missing turnout. 
+
+* `1` = coverage >= 0.95
+* `2` = coverage >= 0.75
+* `3` = coverage < 0.75
+
+We use the worst of the three. 
+
+```{r}
+joined_data <- joined_data |>
+  mutate(
+    messiness_quality = 
+      case_when(
+        messiness < 0.05 ~ 1,
+        messiness < 0.1 ~ 2,
+        TRUE ~ 3
+      ),
+    boundary_quality = 
+      case_when(
+        generated_share < 0.25 ~ 1,
+        generated_share < 0.75 ~ 2,
+        TRUE ~ 3
+      ),
+    coverage_quality = 
+      case_when(
+        coverage >= 0.95 ~ 1,
+        coverage >= 0.75 ~ 2,
+        TRUE ~ 3
+      ),
+    interpolation_quality = pmax(messiness_quality, boundary_quality, coverage_quality)
+  )
+
+```
+
+Let's look at each of the quality variables. 
+
+```{r}
+count(
+  joined_data,
+  interpolation_quality,
+  allocation_quality,
+  denominator_quality
+)
+
+```
+
+Let's use the worst of the three quality tests to set the quality. 
+
+```{r}
+joined_data <- joined_data |>
+  mutate(share_election_turnout_quality = pmax(interpolation_quality, allocation_quality, denominator_quality))
+```
+
+## 4. Explore data quality
+
+```{r}
+joined_data |>
+  ggplot(aes(factor(share_election_turnout_quality), share_election_turnout)) +
+  geom_point(alpha = 0.1) +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "Very High Turnout is Not Associated with Poor Data Quality")
+
+```
+
+# 5. Save the data
+
+Anchorage, Alaska and the places without enough precinct coverage have missing turnout and quality. 
+
+```{r}
+#| label: save-data
+
+all_places <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) |>
+  filter(year == 2024) |>
+  select(state, place)
+
+city_2024 <- all_places |>
+  left_join(joined_data, by = c("state", "place")) |>
+  mutate(year = 2024) |>
+  select(year, state, place, share_election_turnout, share_election_turnout_quality)
+
+stopifnot(nrow(city_2024) == 486)
+
+city_2024 |>
+  map_dbl(~sum(is.na(.x)))
+
+final_folder <- here::here("21_political-participation", "data", "final")
+
+write_csv(city_2024, here::here(final_folder, "voter-turnout-city-2024.csv"))
+
+# combined file for the database build
+bind_rows(
+  read_csv(here::here(final_folder, "voter-turnout-city-2016-2020.csv"),
+           col_types = cols(state = "c", place = "c")),
+  city_2024
+) |>
+  arrange(year) |>
+  write_csv(here::here(final_folder, "voter-turnout-city-2016-2024.csv"))
+  
+```
+
+## Benchmark Against 2020
+
+```{r}
+#| label: compare-2020
+
+turnout_2020 <- read_csv(
+  here::here(final_folder, "voter-turnout-city-2020.csv"),
+  col_types = cols(state = "c", place = "c")
+)
+
+city_2024 |>
+  left_join(turnout_2020, by = c("state", "place"), suffix = c("_2024", "_2020")) |>
+  ggplot(aes(share_election_turnout_2020, share_election_turnout_2024,
+             color = factor(share_election_turnout_quality_2024))) +
+  geom_abline() +
+  geom_point(alpha = 0.4) +
+  labs(
+    title = "Most voter turnouts decreased modestly",
+    color = "2024 quality"
+  ) +
+  coord_equal() +
+  scatter_grid()
+
+```
+
+# Sources
+
+[2024 Precinct-Level Election Results from The New York Times](https://github.com/nytimes/presidential-precinct-map-2024)
+
+[MIT Election Data and Science Lab, County Presidential Election Returns 2000-2024](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/VOQCHQ)
+
+[Mismatched: The Trouble with Making a National Precinct Return Shapefile](https://medium.com/mit-election-lab/mismatched-the-trouble-with-making-a-national-precinct-return-shapefile-fc16a3d3ff94)
+
+[sf:: cheat sheet](https://github.com/rstudio/cheatsheets/blob/main/sf.pdf)
+
+[Geocomputation with R - Spatial data operations](https://geocompr.robinlovelace.net/spatial-operations.html#incongruent)
+
+[Areal Weighted Interpolation](https://cran.r-project.org/web/packages/areal/vignettes/areal-weighted-interpolation.html)
+
+[Precinct-Level Election Data Project](https://web.stanford.edu/~jrodden/jrhome_files/electiondata.htm)

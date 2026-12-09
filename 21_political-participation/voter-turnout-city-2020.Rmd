@@ -10,7 +10,7 @@ output:
     toc: TRUE
     toc_float: TRUE
     toc_depth: 3
-    css: !expr here::here("05_local-governance", "www", "web_report.css")
+    css: !expr here::here("99_construct-database", "www", "web_report.css")
 editor_options:
   chunk_output_type: console
 ---
@@ -114,8 +114,8 @@ states <- tribble(
   mutate(url = 
            if_else(
              !state %in% c("ky", "nj"),
-             here::here("05_local-governance", "voter-turnout", "vest", paste0(state, "_2020.zip")),
-             here::here("05_local-governance", "voter-turnout", "vest", paste0(state, "_2020_vtd_estimates.zip"))
+             here::here("21_political-participation", "data", "vest", paste0(state, "_2020.zip")),
+             here::here("21_political-participation", "data", "vest", paste0(state, "_2020_vtd_estimates.zip"))
            )
   )
 
@@ -125,7 +125,7 @@ Download precinct-level election turnout and shapefile data
 
 ```{r download-vest-data}
 # Create object for VEST directory, and create the directory if it doesn't exist. "vest" is the acronym for the Voting and Election Science Team at University of Florida and Wichita State
-vest_directory <- here::here("05_local-governance", "voter-turnout", "vest")
+vest_directory <- here::here("21_political-participation", "data", "vest")
 
 if (!dir.exists(vest_directory)) {
 
@@ -149,19 +149,25 @@ urls <- c(
 
 vest_data <- c(
   # All states except KY and NJ
-  here::here(paste0("05_local-governance/voter-turnout/vest/",
+  here::here(paste0("21_political-participation/data/vest/",
                     states$state[1:49],
                     "_2020.zip")),
   # KY and NJ
-  here::here(paste0("05_local-governance/voter-turnout/vest/",
+  here::here(paste0("21_political-participation/data/vest/",
                     states$state[50:51],
                     "_2020_vtd_estimates.zip"))
 )
 
 if (!all(file.exists(vest_data))) {
   
-  download.file(urls,
-                destfile = vest_data)
+  missing <- !file.exists(vest_data)
+  
+  # download.file() accepts one url at a time; mode = "wb" keeps the zips valid
+  walk2(
+    .x = urls[missing],
+    .y = vest_data[missing],
+    .f = ~ download.file(url = .x, destfile = .y, mode = "wb")
+  )
 
 }
 
@@ -528,8 +534,7 @@ map_trouble("0135896")
 Compare the VEST precinct-level election returns used in our interpolation to the MIT Election Lab precinct-level returns
 
 ```{r}
-# mit <- read_csv(here::here("05_local-governance", 
-#                            "voter-turnout", 
+# mit <- read_csv(here::here("21_political-participation", 
 #                            "data",
 #                            "mit", 
 #                            "precinctpres_2000-2020.csv"))
@@ -549,8 +554,7 @@ Interpolate the precinct-level election returns data to the county instead of pl
 
 ```{r}
 # Load MIT Election Lab county-level returns. This code is copied directly from `voter-turnout.Rmd` which used the same data
-# mit <- read_csv(here::here("05_local-governance", 
-#                            "voter-turnout", 
+# mit <- read_csv(here::here("21_political-participation", 
 #                            "data",
 #                            "mit", 
 #                            "countypres_2000-2020.csv")) %>%
@@ -626,15 +630,20 @@ Interpolate the precinct-level election returns data to the county instead of pl
 There are a few independent cities and counties in our data set. In these cases, the census place perfectly matches a county and we can pull the county results and compare them to the interpolated place results.
 
 ```{r compare-independent-cities}
-# pull county results
-mit <- read_csv(here::here("05_local-governance", 
-                           "voter-turnout", 
-                           "data",
-                           "mit", 
-                           "countypres_2000-2020.csv")) %>%
+# MIT's 2000-2024 file must be downloaded manually; see voter-turnout-2024.qmd
+mit_data <- here::here("21_political-participation", 
+                       "data",
+                       "mit", 
+                       "countypres_2000-2024.csv")
+
+stopifnot(file.exists(mit_data))
+
+# pull county results; totalvotes avoids double counting vote-mode rows
+mit <- read_csv(mit_data) %>%
   filter(year == 2020) %>%
-  group_by(county_fips) %>%
-  summarize(votes = sum(candidatevotes))
+  distinct(county_fips, totalvotes) %>%
+  mutate(county_fips = str_pad(county_fips, width = 5, side = "left", pad = "0")) %>%
+  rename(votes = totalvotes)
 
 # pull crosswalk to make join possible
 place_to_county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) %>%
@@ -672,13 +681,11 @@ The US Census Bureau creates a special tabulation of the 2016-2020 ACS that incl
 If the data are not downloaded, then we download and unzip the data.
 
 ```{r download-cvap}
-cvap_zip <- here::here("05_local-governance",
-                       "voter-turnout",
+cvap_zip <- here::here("21_political-participation",
                        "data",
                        "CVAP_2016-2020_ACS_csv_files.zip")
 
-cvap_data <- here::here("05_local-governance",
-                        "voter-turnout",
+cvap_data <- here::here("21_political-participation",
                         "data",
                         "CVAP_2016-2020_ACS_csv_files")
 
@@ -701,8 +708,7 @@ Next, we load and clean the data. The variable of interest is `cvap_est`.
 > cvap_est: The rounded estimate of the total number of United States citizens 18 years of age or older for that geographic area and group.
 
 ```{r load-cvap}
-cvap <- read_csv(here::here("05_local-governance", 
-                            "voter-turnout",
+cvap <- read_csv(here::here("21_political-participation", 
                             "data",
                             "CVAP_2016-2020_ACS_csv_files", 
                             "Place.csv"))
@@ -739,7 +745,7 @@ We calculate turnout and the coefficient of variation for the CVAP estimate.
 
 ```{r calculate-turnout}
 joined_data <- joined_data %>%
-  mutate(election_turnout = total_votes / cvap) %>%
+  mutate(share_election_turnout = total_votes / cvap) %>%
   mutate(cv = (cvap_moe / 1.645) / cvap)
 
 ```
@@ -762,18 +768,18 @@ joined_data %>%
 
 ```{r}
 stopifnot(
-  max(joined_data$election_turnout, na.rm = TRUE) <= 1
+  max(joined_data$share_election_turnout, na.rm = TRUE) <= 1
 )
 
 stopifnot(
-  min(joined_data$election_turnout, na.rm = TRUE) >= 0
+  min(joined_data$share_election_turnout, na.rm = TRUE) >= 0
 )
 
 ```
 
 ```{r}
 joined_data %>%
-  ggplot(aes(total_votes, election_turnout)) +
+  ggplot(aes(total_votes, share_election_turnout)) +
   geom_point(alpha = 0.1) +
   scale_x_log10() +
   scale_y_continuous(limits = c(0, 1),
@@ -782,7 +788,7 @@ joined_data %>%
   labs(title = "There Isn't Much Relationship Between Turnout and Votes")
 
 joined_data %>%
-  ggplot(aes(cvap, election_turnout)) +
+  ggplot(aes(cvap, share_election_turnout)) +
   geom_point(alpha = 0.1) +
   scale_x_log10() +
   scale_y_continuous(limits = c(0, 1),
@@ -818,7 +824,7 @@ If anything, a stricter threshold is necessary because the estimates are used in
 joined_data <- joined_data %>%
   mutate(
     denominator_quality = case_when(
-      is.na(election_turnout) ~ NA_real_,
+      is.na(share_election_turnout) ~ NA_real_,
       cv >= 0.15 ~ 3,
       cv >= 0.05 ~ 2,
       TRUE ~ 1
@@ -891,14 +897,14 @@ Let's use the worst of the three quality tests to set the quality.
 
 ```{r}
 joined_data <- joined_data %>%
-  mutate(election_turnout_quality = pmax(interpolation_quality, allocation_quality, denominator_quality))
+  mutate(share_election_turnout_quality = pmax(interpolation_quality, allocation_quality, denominator_quality))
 ```
 
 ## 4. Explore data quality
 
 ```{r}
 joined_data %>%
-  ggplot(aes(factor(election_turnout_quality), election_turnout)) +
+  ggplot(aes(factor(share_election_turnout_quality), share_election_turnout)) +
   geom_point(alpha = 0.1) +
   scale_y_continuous(limits = c(0, 1),
                      expand = expansion(mult = c(0, 0.1))) +
@@ -911,12 +917,20 @@ joined_data %>%
 # 5. Save the data
 
 ```{r save-data}
-joined_data %>%
+city_2020 <- joined_data %>%
   mutate(year = 2020) %>%
-  select(year, state, place, election_turnout, election_turnout_quality) %>%
-  write_csv(here::here("05_local-governance",
-                       "voter-turnout",
-                       "voter-turnout-city-2020.csv"))
+  select(year, state, place, share_election_turnout, share_election_turnout_quality)
+
+final_folder <- here::here("21_political-participation", "data", "final")
+
+write_csv(city_2020, here::here(final_folder, "voter-turnout-city-2020.csv"))
+
+# combined file for the database build
+bind_rows(
+  read_csv(here::here(final_folder, "voter-turnout-city-2016.csv")),
+  city_2020
+) %>%
+  write_csv(here::here(final_folder, "voter-turnout-city-2016-2020.csv"))
   
 ```
 
