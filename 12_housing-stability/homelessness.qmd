@@ -17,7 +17,8 @@ knitr:
     dev: ragg_png
 params:
   geography: "county"
-  years: !expr 2014:2022
+  national_state: "yes"
+  years: !expr 2014:2023
 ---
 
 ```{r}
@@ -25,7 +26,7 @@ params:
 #| include: false
 
 # This program creates the number and share of homeless students by county or
-# place for school years 2014-15 through 2022-23. Race/ethnicity breakdowns
+#place for school years 2014-15 through 2023-24. Race/ethnicity breakdowns
 # are only available for 2019-20 onward.
 #
 # Geography is controlled by params$geography ("county" or "place")
@@ -34,6 +35,7 @@ params:
 # - Original Stata code by E. Blom (2020/08/04)
 # - Updated by E. Gutierrez (September 2022, February 2024, December 2024)
 # - Translated to R/Quarto by Manu Alcalá Kovalski (2026)
+# - Updated for state and national results by JP Walsh (2026)
 ```
 
 ## Overview
@@ -214,7 +216,8 @@ ccd_directory <- map_dfr(params$years, function(yr) {
     source = "ccd",
     topic = "directory",
     filters = list(year = yr),
-    add_labels = FALSE
+    add_labels = FALSE, 
+    csv = T
   ) |>
     select(all_of(cols)) |>
     filter(!is.na(county_code))
@@ -265,7 +268,8 @@ if (has_race_data) {
       topic = "enrollment",
       subtopic = "race",
       filters = list(year = yr, grade = 99, sex = 99),
-      add_labels = FALSE
+      add_labels = FALSE, 
+      csv = T
     ) |>
       select(year, leaid, race, enrollment) |>
       filter(race != 99)
@@ -310,9 +314,9 @@ if (has_race_data) {
 
 EdDataExpress publishes homeless student enrollment data (Data Group 655).
 
-### Manual Download Instructions for 2022-23 Data
+### Manual Download Instructions for 2022-24 Data
 
-Due to changes in the EdDataExpress website, data for 2022-23 must be manually downloaded. The website has known performance issues (documented December 2024):
+Due to changes in the EdDataExpress website, data for 2022-24 must be manually downloaded. The website has known performance issues (documented December 2024):
 
 -   The "Reset Filters" button does not work properly
 -   Filters may disappear or the page may appear blank - refresh and try again
@@ -327,15 +331,18 @@ Due to changes in the EdDataExpress website, data for 2022-23 must be manually d
 2.  **Clear pre-set filters first**: For each filter on the left menu (State, Level, School Year, Population), click "Deselect All" to clear the defaults
 3.  **Set filters in this order** (important - set other filters BEFORE state):
     -   **Level**: Select "Local Education Agency"
-    -   **School Year**: Select "2022-2023"
+    -   **School Year**: Select "2022-2024"
     -   **Population**: Select "Homeless Students"
     -   **State**: Leave empty (all states) or select specific states
 4.  Verify **Data Group = 655** ("Homeless students enrolled") is shown in results
 5.  Click "Download Data"
 6.  Save to: `12_housing-stability/data/raw/`
-    -   Save as `2022-23 LEA homeless student data.csv`
+    -   Save as `2022-24 LEA homeless student data.csv`
 
-**Alternatively**, the 2022-23 file is available on Box in the `Metrics_2025_round` folder.
+**Alternatively**, the 2023-24 file is available on Box in the `Metrics_2025_round` folder.
+*** The automated download is giving trouble - perhaps because Ed has added protection against it - you may have to insert the links and download manually*
+
+Save manually downloaded CSVs with their original filenames in the raw-data folder (including the `-wide` suffix for 2018-19). Existing CSVs are used without downloading them again.
 
 ```{r}
 #| label: download-eddataexpress
@@ -345,33 +352,35 @@ Due to changes in the EdDataExpress website, data for 2022-23 must be manually d
 # 2019-2021: EdDataExpress zip files
 # 2022+: Requires manual download due to EdDataExpress website changes
 download_urls <- tribble(
-  ~year, ~url, ~is_zip,
-  2014, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2014-15.csv", FALSE,
-  2015, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2015-16.csv", FALSE,
-  2016, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2016-17.csv", FALSE,
-  2017, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2017-18.csv", FALSE,
-  2018, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2018-19-wide.csv", FALSE,
-  2019, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_6526/SY1920_FS118_DG655_LEA_data_files.zip", TRUE,
-  2020, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_8321/SY2021_FS118_DG655_LEA_data_files.zip", TRUE,
-  2021, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_11718/SY2122_FS118_DG655_LEA_data_files.zip", TRUE
+  ~year, ~url, ~is_zip, ~file_name,
+  2014, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2014-15.csv", FALSE, "lea-homeless-enrolled-sy2014-15.csv",
+  2015, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2015-16.csv", FALSE, "lea-homeless-enrolled-sy2015-16.csv",
+  2016, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2016-17.csv", FALSE, "lea-homeless-enrolled-sy2016-17.csv",
+  2017, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2017-18.csv", FALSE, "lea-homeless-enrolled-sy2017-18.csv",
+  2018, "https://www2.ed.gov/about/inits/ed/edfacts/data-files/lea-homeless-enrolled-sy2018-19-wide.csv", FALSE, "lea-homeless-enrolled-sy2018-19-wide.csv",
+  2019, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_6526/SY1920_FS118_DG655_LEA_data_files.zip", TRUE, "SY1920_FS118_DG655_LEA.csv",
+  2020, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_8321/SY2021_FS118_DG655_LEA_data_files.zip", TRUE, "SY2021_FS118_DG655_LEA.csv",
+  2021, "https://eddataexpress.ed.gov/sites/default/files/data_download/EID_11718/SY2122_FS118_DG655_LEA_data_files.zip", TRUE, "SY2122_FS118_DG655_LEA.csv"
 )
 
 # Download files (zip for 2019+, direct CSV for 2014-2018)
-pwalk(download_urls, function(year, url, is_zip) {
+pwalk(download_urls, function(year, url, is_zip, file_name) {
+  csv_file <- here(raw_dir, file_name)
+  if (file.exists(csv_file)) {
+    return(invisible(NULL))
+  }
   if (is_zip) {
     zip_file <- here(raw_dir, glue("EdDataEx_Homelessness_{year}.zip"))
     if (!file.exists(zip_file)) {
       message(glue("Downloading EdDataExpress data for {year}..."))
       download.file(url, zip_file, mode = "wb")
-      unzip(zip_file, exdir = raw_dir)
     }
+    
+       unzip(zip_file, exdir = raw_dir)
   } else {
-    csv_file <- here(raw_dir, glue("EDFacts_Homelessness_{year}.csv"))
-    if (!file.exists(csv_file)) {
-      message(glue("Downloading EdFacts data for {year}..."))
-      download.file(url, csv_file, mode = "wb")
+    message(glue("Downloading EdFacts data for {year}..."))
+    download.file(url, csv_file, mode = "wb")
     }
-  }
 })
 ```
 
@@ -381,14 +390,12 @@ pwalk(download_urls, function(year, url, is_zip) {
 # Function to read homeless enrollment files (EdFacts 2014-2018, EdDataExpress 2019+)
 read_homeless_data <- function(yr) {
   # File names vary by year and source
-  if (yr <= 2018) {
-    file_name <- glue("EDFacts_Homelessness_{yr}.csv")
+   if (yr <= 2021) {
+    file_name <- download_urls$file_name[match(yr, download_urls$year)]
   } else {
     file_name <- case_when(
-      yr == 2019 ~ "SY1920_FS118_DG655_LEA.csv",
-      yr == 2020 ~ "SY2021_FS118_DG655_LEA.csv",
-      yr == 2021 ~ "SY2122_FS118_DG655_LEA.csv",
-      yr == 2022 ~ "2022-23 LEA homeless student data.csv"
+      yr == 2022 ~ "2022-23 LEA homeless student data.csv",
+      yr == 2023 ~ "2023-24 LEA homeless student data.csv"
     )
   }
 
@@ -584,6 +591,8 @@ if (has_race_data) {
 
 ## Merge and Aggregate to Geography Level
 
+### County and place
+
 ```{r}
 #| label: merge-aggregate
 
@@ -671,6 +680,63 @@ geo_homeless <- geo_homeless |>
     .cols = matches("^(homeless|black|white|hispanic|other)_(lb|ub)$")
   )
 ```
+
+
+### State and national level
+
+```{r}
+#| label: aggregate-state-national
+
+# Aggregate to national and state geography level
+if (params$national_state == "yes") {
+  
+  #For national, create a "national" level state indicator 
+  geo_homeless_national <- homeless_merged |>
+    mutate(state = "National")|>
+    group_by(year, state) |>
+    summarize(
+      across(all_of(count_vars), ~ sum(.x, na.rm = TRUE)),
+      across(matches("_(lb|ub)$"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("supp_"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("enroll_nonsupp_"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("enroll_"), ~ sum(.x, na.rm = TRUE)),
+      enrollment = sum(enrollment, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # For state, aggregate by state and year
+  geo_homeless_state <- homeless_merged |>
+    group_by(year, state) |>
+    summarize(
+      across(all_of(count_vars), ~ sum(.x, na.rm = TRUE)),
+      across(matches("_(lb|ub)$"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("supp_"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("enroll_nonsupp_"), ~ sum(.x, na.rm = TRUE)),
+      across(starts_with("enroll_"), ~ sum(.x, na.rm = TRUE)),
+      enrollment = sum(enrollment, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+# Bind state-national 
+  
+geo_homeless_state_national <- geo_homeless_state %>% 
+  bind_rows(geo_homeless_national)
+
+  
+# Rename count variables
+geo_homeless_state_national <- geo_homeless_state_national |>
+  rename_with(
+    ~ str_c(.x, "_count"),
+    .cols = all_of(count_vars)
+  ) |>
+  rename_with(
+    ~ str_replace(.x, "_(lb|ub)$", "_count_\\1"),
+    .cols = matches("^(homeless|black|white|hispanic|other)_(lb|ub)$")
+  )
+}
+```
+
+
 
 ## Calculate Shares and Quality Metrics
 
@@ -814,6 +880,150 @@ for (var in count_vars) {
 }
 ```
 
+### State and national
+
+```{r}
+#| label: calculate-shares-state-national
+
+# Calculate shares
+geo_homeless_state_national <- geo_homeless_state_national |>
+  mutate(
+    # Share of all students who are homeless
+    homeless_share = homeless_count / enrollment,
+    # Coverage metrics
+    coverage_homeless = enroll_nonsupp_homeless / enrollment
+  )
+
+# Race-specific shares (only for years with race data)
+if (has_race_data) {
+  geo_homeless_state_national <- geo_homeless_state_national |>
+    mutate(
+      black_share = black_count / enroll_black,
+      white_share = white_count / enroll_white,
+      hispanic_share = hispanic_count / enroll_hispanic,
+      other_share = other_count / enroll_other
+    )
+}
+```
+
+```{r}
+#| label: calculate-quality-state-national
+
+# Calculate quality flags
+geo_homeless_state_national <- geo_homeless_state_national |>
+  mutate(
+    homeless_quality_count = calc_quality(homeless_count, homeless_count_lb, homeless_count_ub)
+  )
+
+if (has_race_data) {
+  geo_homeless_state_national <- geo_homeless_state_national |>
+    mutate(
+      black_quality_count = calc_quality(black_count, black_count_lb, black_count_ub),
+      white_quality_count = calc_quality(white_count, white_count_lb, white_count_ub),
+      hispanic_quality_count = calc_quality(hispanic_count, hispanic_count_lb, hispanic_count_ub),
+      other_quality_count = calc_quality(other_count, other_count_lb, other_count_ub)
+    )
+}
+
+# Adjust quality for small total enrollment
+geo_homeless_state_national <- geo_homeless_state_national |>
+  mutate(
+    homeless_quality_count = if_else(enrollment < 30, 3L, homeless_quality_count)
+  )
+```
+
+### Apply Data Suppression Rules: State and national
+
+Five layers of suppression to protect privacy and ensure data quality.
+
+```{r}
+#| label: apply-suppression-rules-state-national
+
+# Function to calculate quality flag based on upper/lower bound ratio for state and national
+#Give state and national a larger ratio for quality given size 
+calc_quality <- function(count, lb, ub) {
+  ratio <- ub / pmax(lb, 0.001)
+  case_when(
+    ratio <= 1.1 ~ 1L,
+    ratio <= 1.15 ~ 2L,
+    !is.na(count) ~ 3L,
+    TRUE ~ NA_integer_
+  )
+}
+
+
+# Rule 1: If homeless_count < 10, suppress all metrics
+geo_homeless_state_national <- geo_homeless_state_national |>
+  mutate(
+    across(
+      c(ends_with("_count"), ends_with("_count_lb"), ends_with("_count_ub"),
+        ends_with("_share"), ends_with("_quality_count")),
+      ~ if_else(homeless_count < 10, NA_real_, as.numeric(.x))
+    )
+  )
+
+# Rule 2: Quality = 3 if 10 <= homeless_count < 30
+geo_homeless_state_national <- geo_homeless_state_national |>
+  mutate(
+    across(
+      ends_with("_quality_count"),
+      ~ if_else(homeless_count >= 10 & homeless_count < 30, 3, .x)
+    )
+  )
+
+# Rule 3: If share > 1, suppress (impossible value)
+for (var in count_vars) {
+  share_var <- paste0(var, "_share")
+  geo_homeless_state_national <- geo_homeless_state_national |>
+    mutate(
+      across(
+        starts_with(var),
+        ~ if_else(.data[[share_var]] > 1 & !is.na(.data[[share_var]]), NA_real_, .x)
+      )
+    )
+}
+
+# Rule 4: If race subgroup totals are <70% or >110% of total homeless, suppress race metrics
+if (has_race_data) {
+  geo_homeless_state_national <- geo_homeless_state_national |>
+    mutate(
+      total_race = rowSums(
+        across(c(black_count, white_count, hispanic_count, other_count)),
+        na.rm = TRUE
+      ),
+      share_race_total = (total_race / homeless_count) * 100,
+      share_race_total = if_else(is.na(black_count), NA_real_, share_race_total)
+    )
+
+  race_vars_only <- c("black", "white", "hispanic", "other")
+  for (var in race_vars_only) {
+    geo_homeless_state_national <- geo_homeless_state_national |>
+      mutate(
+        across(
+          starts_with(var),
+          ~ if_else(
+            (share_race_total < 70 | share_race_total > 110) & !is.na(share_race_total),
+            NA_real_,
+            .x
+          )
+        )
+      )
+  }
+}
+
+# Rule 5: If count <= 2, suppress (reapply cell size suppression)
+for (var in count_vars) {
+  count_var <- paste0(var, "_count")
+  geo_homeless_state_national <- geo_homeless_state_national |>
+    mutate(
+      across(
+        starts_with(var),
+        ~ if_else(.data[[count_var]] <= 2 & !is.na(.data[[count_var]]), NA_real_, .x)
+      )
+    )
+}
+```
+
 ## Merge with Crosswalk and Finalize
 
 ```{r}
@@ -853,6 +1063,32 @@ if (has_race_data) {
 final_data <- final_data |>
   arrange(year, state, .data[[settings$geo_var]])
 ```
+
+
+### Crate final state and national
+
+```{r}
+#| label: finalize-state-national
+
+# Create share quality variables (same as count quality)
+final_data_state_national <- geo_homeless_state_national |>
+  mutate(homeless_quality_share = homeless_quality_count)
+
+if (has_race_data) {
+  final_data_state_national <- final_data_state_national |>
+    mutate(
+      black_quality_share = black_quality_count,
+      white_quality_share = white_quality_count,
+      hispanic_quality_share = hispanic_quality_count,
+      other_quality_share = other_quality_count
+    )
+}
+
+# Sort data
+final_data_state_national <- final_data_state_national |>
+  arrange(year, state)
+```
+
 
 ## Quality Checks
 
@@ -968,6 +1204,120 @@ if (has_race_data) {
 }
 ```
 
+### Quality checks: State and National
+
+```{r}
+#| label: quality-checks-state-national
+
+# Summary by year
+message("Summary by year:")
+final_data_state_national |>
+  group_by(year) |>
+  summarize(
+    n_geographies = n(),
+    n_with_data = sum(!is.na(homeless_count)),
+    pct_with_data = round(100 * n_with_data / n_geographies, 1),
+    mean_share = mean(homeless_share, na.rm = TRUE),
+    median_share = median(homeless_share, na.rm = TRUE)
+  ) |>
+  print()
+
+# Quality flag distribution
+message("\nQuality flag distribution:")
+final_data_state_national |>
+  count(year, homeless_quality_count) |>
+  pivot_wider(names_from = homeless_quality_count, values_from = n, values_fill = 0) |>
+  print()
+
+# Verify bounds: count should always be between lb and ub
+bounds_check <- final_data_state_national |>
+  filter(
+    !is.na(homeless_count),
+    homeless_count < homeless_count_lb | homeless_count > homeless_count_ub
+  )
+
+if (nrow(bounds_check) > 0) {
+  warning(glue("{nrow(bounds_check)} observations have counts outside bounds!"))
+} else {
+  message("\n Bounds check passed: all counts within [lb, ub]")
+}
+
+# Check for impossible shares
+share_check <- final_data_state_national |>
+  filter(!is.na(homeless_share) & (homeless_share < 0 | homeless_share > 1))
+
+if (nrow(share_check) > 0) {
+  warning(glue("{nrow(share_check)} observations have shares outside [0, 1]!"))
+} else {
+  message(" Share check passed: all shares in [0, 1]")
+}
+```
+
+```{r}
+#| label: visual-checks-state-national
+#| fig-width: 10
+#| fig-height: 6
+
+# Distribution of homeless share by year
+final_data_state_national |>
+  filter(!is.na(homeless_share), homeless_share > 0, homeless_share < 0.5) |>
+  ggplot(aes(x = homeless_share)) +
+  geom_histogram(bins = 50, fill = "#1696d2", color = "white") +
+  facet_wrap(~year) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  labs(
+    title = glue("Distribution of Homeless Share by Year (State and National Level)"),
+    x = "Share of Students Experiencing Homelessness",
+    y = glue("Number of States/National")
+  ) +
+  theme_minimal()
+
+# Distribution by quality level
+final_data_state_national |>
+  filter(!is.na(homeless_share), !is.na(homeless_quality_count),
+         homeless_share > 0, homeless_share < 0.5) |>
+  ggplot(aes(x = homeless_share)) +
+  geom_histogram(bins = 30, fill = "#1696d2", color = "white") +
+  facet_grid(year ~ homeless_quality_count, labeller = label_both) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Distribution of Homeless Share by Year and Quality Flag",
+    x = "Share of Students Experiencing Homelessness",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+# Distribution of homeless share by race/ethnicity subgroup
+if (has_race_data) {
+  final_data_state_national |>
+    filter(year %in% race_years) |>
+    select(year, state, 
+           black_share, white_share, hispanic_share, other_share) |>
+    pivot_longer(
+      cols = ends_with("_share"),
+      names_to = "subgroup",
+      values_to = "share"
+    ) |>
+    mutate(
+      subgroup = subgroup |>
+        str_remove("_share") |>
+        str_to_title() |>
+        recode("Other" = "Other Races")
+    ) |>
+    filter(!is.na(share), share > 0, share < 0.5) |>
+    ggplot(aes(x = share)) +
+    geom_histogram(bins = 30, fill = "#1696d2", color = "white") +
+    facet_grid(year ~ subgroup) +
+    scale_x_continuous(labels = scales::percent_format()) +
+    labs(
+      title = glue("Homeless Share by Race/Ethnicity (State and National Level)"),
+      x = "Share of Students Experiencing Homelessness",
+      y = glue("Number of States/Nation")
+    ) +
+    theme_minimal()
+}
+```
+
 ## Export Final Data
 
 ```{r}
@@ -1062,6 +1412,183 @@ if (has_race_data) {
 
 message(glue("\n Export complete for {params$geography} geography!"))
 ```
+
+
+### Export final data state and national
+
+National
+
+```{r}
+#| label: export-national
+
+# Prepare data for export (convert NA to empty string for CSV)
+export_data <- final_data_state_national |>
+  mutate(across(where(is.numeric), ~ as.character(round(.x, 10)))) |>
+  mutate(across(everything(), ~ if_else(is.na(.x) | .x == "NA", "", .x)))
+
+# National
+final_data_export_national <- export_data |>
+  filter(state == "National") |>
+  select(
+    year,
+    count_homeless = homeless_count,
+    count_homeless_lb = homeless_count_lb,
+    count_homeless_ub = homeless_count_ub,
+    share_homeless = homeless_share,
+    count_homeless_quality = homeless_quality_count,
+    share_homeless_quality = homeless_quality_share
+  )
+
+write_csv(final_data_export_national, here(
+  final_dir,
+  glue("homelessness_{year_range}_national.csv")
+), na = "")
+
+# Export subgroup data (long format) - only for years with race data
+if (has_race_data) {
+  subgroup_year_range <- glue("{min(race_years)}-{max(race_years)}")
+
+
+  # Filter to race years and reshape to long format
+  export_subgroups <- export_data |>
+    filter(year %in% race_years,
+           state == "National") |>
+    select(
+      year, 
+      homeless_count, homeless_count_lb, homeless_count_ub,
+      homeless_share, homeless_quality_count, homeless_quality_share,
+      black_count, black_count_lb, black_count_ub,
+      black_share, black_quality_count, black_quality_share,
+      white_count, white_count_lb, white_count_ub,
+      white_share, white_quality_count, white_quality_share,
+      hispanic_count, hispanic_count_lb, hispanic_count_ub,
+      hispanic_share, hispanic_quality_count, hispanic_quality_share,
+      other_count, other_count_lb, other_count_ub,
+      other_share, other_quality_count, other_quality_share
+    ) |>
+    pivot_longer(
+      cols = -c(year),
+      names_to = c("subgroup", ".value"),
+      names_pattern = "(homeless|black|white|hispanic|other)_(.*)"
+    ) |>
+    rename(
+      count_homeless = count,
+      count_homeless_lb = count_lb,
+      count_homeless_ub = count_ub,
+      share_homeless = share,
+      count_homeless_quality = quality_count,
+      share_homeless_quality = quality_share
+    ) |>
+    mutate(
+      subgroup_type = if_else(subgroup == "homeless", "all", "race-ethnicity"),
+      subgroup = case_when(
+        subgroup == "homeless" ~ "All",
+        subgroup == "black" ~ "Black, Non-Hispanic",
+        subgroup == "white" ~ "White, Non-Hispanic",
+        subgroup == "hispanic" ~ "Hispanic",
+        subgroup == "other" ~ "Other Races and Ethnicities"
+      )
+    ) |>
+    select(
+      year, subgroup_type, subgroup,
+      count_homeless, count_homeless_lb, count_homeless_ub,
+      share_homeless, count_homeless_quality, share_homeless_quality
+    ) |>
+    arrange(year, subgroup_type, subgroup)
+
+  write_csv(export_subgroups, here(
+    final_dir, glue("homelessness_{subgroup_year_range}_subgroups_national.csv")), 
+    na = "")
+}
+
+```
+
+State
+
+```{r}
+#| label: export-state
+
+# Prepare data for export (convert NA to empty string for CSV)
+export_data <- final_data_state_national |>
+  mutate(across(where(is.numeric), ~ as.character(round(.x, 10)))) |>
+  mutate(across(everything(), ~ if_else(is.na(.x) | .x == "NA", "", .x)))
+
+# National
+final_data_export_state <- export_data |>
+  filter(state != "National") |>
+  select(
+    year, state,
+    count_homeless = homeless_count,
+    count_homeless_lb = homeless_count_lb,
+    count_homeless_ub = homeless_count_ub,
+    share_homeless = homeless_share,
+    count_homeless_quality = homeless_quality_count,
+    share_homeless_quality = homeless_quality_share
+  )
+
+write_csv(final_data_export_state, here(
+  final_dir,
+  glue("homelessness_{year_range}_state.csv")
+), na = "")
+
+# Export subgroup data (long format) - only for years with race data
+if (has_race_data) {
+  subgroup_year_range <- glue("{min(race_years)}-{max(race_years)}")
+
+
+  # Filter to race years and reshape to long format
+  export_subgroups <- export_data |>
+    filter(year %in% race_years, state != "National") |>
+    select(
+      year, state, 
+      homeless_count, homeless_count_lb, homeless_count_ub,
+      homeless_share, homeless_quality_count, homeless_quality_share,
+      black_count, black_count_lb, black_count_ub,
+      black_share, black_quality_count, black_quality_share,
+      white_count, white_count_lb, white_count_ub,
+      white_share, white_quality_count, white_quality_share,
+      hispanic_count, hispanic_count_lb, hispanic_count_ub,
+      hispanic_share, hispanic_quality_count, hispanic_quality_share,
+      other_count, other_count_lb, other_count_ub,
+      other_share, other_quality_count, other_quality_share
+    ) |>
+    pivot_longer(
+      cols = -c(year, state),
+      names_to = c("subgroup", ".value"),
+      names_pattern = "(homeless|black|white|hispanic|other)_(.*)"
+    ) |>
+    rename(
+      count_homeless = count,
+      count_homeless_lb = count_lb,
+      count_homeless_ub = count_ub,
+      share_homeless = share,
+      count_homeless_quality = quality_count,
+      share_homeless_quality = quality_share
+    ) |>
+    mutate(
+      subgroup_type = if_else(subgroup == "homeless", "all", "race-ethnicity"),
+      subgroup = case_when(
+        subgroup == "homeless" ~ "All",
+        subgroup == "black" ~ "Black, Non-Hispanic",
+        subgroup == "white" ~ "White, Non-Hispanic",
+        subgroup == "hispanic" ~ "Hispanic",
+        subgroup == "other" ~ "Other Races and Ethnicities"
+      )
+    ) |>
+    select(
+      year, state, subgroup_type, subgroup,
+      count_homeless, count_homeless_lb, count_homeless_ub,
+      share_homeless, count_homeless_quality, share_homeless_quality
+    ) |>
+    arrange(year, state, subgroup_type, subgroup)
+
+   write_csv(export_subgroups, here(
+    final_dir, glue("homelessness_{subgroup_year_range}_subgroups_state.csv")), 
+    na = "")
+}
+
+```
+
 
 ## Final Data Evaluation
 
