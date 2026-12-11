@@ -74,7 +74,10 @@ evaluate_final_data <- function(metric_var,
   
   # Pull expected variable names
   expected_variables <- get_expected_metric_vars(tech_spec)
-  
+
+  # Pull expected value range (NULL when the tech spec leaves RANGE blank)
+  range_bounds <- get_expected_range(tech_spec)
+
   ### CHECKS
   
   checks <- list(
@@ -122,6 +125,34 @@ evaluate_final_data <- function(metric_var,
       expr = function() check_NA_across_rows(data),
       cond = isTRUE(confidence_intervals),
       msg = "Confidence interval and quality variables don't have NA values in alignemnet."
+    ),
+    list(
+      # Check metric values fall within the expected range from the tech spec
+      chk = "Value Ranges",
+      expr = function() check_value_ranges(data, metric_var, range_bounds),
+      cond = !is.null(range_bounds),
+      msg = "Some metric values are outside the expected range from the tech spec."
+    ),
+    list(
+      # Check for duplicate rows based on key columns
+      chk = "Duplicate Rows",
+      expr = function() check_duplicates(data, geo, subgroups),
+      cond = TRUE,
+      msg = "Duplicate rows detected in the data."
+    ),
+    list(
+      # Check quality flag columns only contain valid values (1, 2, 3, or NA)
+      chk = "Quality Flag Values",
+      expr = function() check_quality_flag_values(data),
+      cond = TRUE,
+      msg = "Quality flag columns contain values other than 1, 2, 3, or NA."
+    ),
+    list(
+      # Check the number of geographies per year matches the expected counts
+      chk = "Row Counts",
+      expr = function() check_row_counts(data, geo),
+      cond = TRUE,
+      msg = "Number of geographies in at least one year does not match the expected count."
     )
   )
   
@@ -562,3 +593,186 @@ check_expected_years <- function(data, exp_years, subgroups) {
 }
 
 
+#' Reads the expected value range for a metric from the technical specification
+#'
+#' The RANGE column holds one range per metric and geography, so every row of
+#' the subset tech spec should agree. A blank RANGE means there is no range
+#' check for that metric.
+#'
+#' @param df_tech_spec The technical specification for relevant metric.
+#'
+#' @returns A named numeric vector c(min = , max = ), or NULL if the RANGE is blank.
+#'
+get_expected_range <- function(df_tech_spec) {
+
+  range_text <- df_tech_spec %>%
+    filter(!is.na(range), range != "") %>%
+    distinct(range) %>%
+    pull(range)
+
+  if (length(range_text) == 0) {
+    return (NULL)
+  }
+
+  if (length(range_text) > 1) {
+    stop("The technical specification lists more than one RANGE for this metric: ",
+         paste(range_text, collapse = "; "))
+  }
+
+  parse_range(range_text)
+}
+
+
+#' Converts a RANGE value from the technical specification into numbers
+#'
+#' The tech spec writes ranges in two ways:
+#' - "0-1" or "0-50000" for ranges that start at zero or above
+#' - "-3 to 3" when the minimum is negative, because "-3-3" would be ambiguous
+#'
+#' @param range_text A RANGE value, e.g. "0-1" or "-3 to 3".
+#'
+#' @returns A named numeric vector c(min = , max = ).
+#'
+parse_range <- function(range_text) {
+
+  # Capture a number, then a "-" or " to " separator, then a second number
+  bounds <- str_match(range_text, "^\\s*(-?[0-9.]+)\\s*(?:-|to)\\s*(-?[0-9.]+)\\s*$")
+
+  # A RANGE we can't read is a mistake in the tech spec, so stop instead of
+  # quietly skipping the check
+  if (is.na(bounds[1, 1])) {
+    stop("Could not read the RANGE value '", range_text, "' in the technical specification. ",
+         "Use the form '0-1', or '-3 to 3' for a negative minimum.")
+  }
+
+  c(min = as.numeric(bounds[1, 2]), max = as.numeric(bounds[1, 3]))
+}
+
+
+#' Checks that metric values fall within the range in the technical specification
+#'
+#' Missing values are allowed because suppressed geographies are stored as NA.
+#'
+#' @param data The data that is staged to be read out as the final file.
+#' @param metric_var The metric variable to check.
+#' @param range_bounds A named numeric vector c(min = , max = ) from get_expected_range().
+#'
+#' @returns NULL (throws error if any values are out of range)
+#'
+check_value_ranges <- function(data, metric_var, range_bounds) {
+
+  # between() returns NA for missing values, and filter() drops those rows
+  out_of_range <- data %>%
+    filter(!between(.data[[metric_var]], range_bounds["min"], range_bounds["max"]))
+
+  if (nrow(out_of_range) > 0) {
+    stop(nrow(out_of_range), " values of '", metric_var, "' are outside the expected range ",
+         range_bounds["min"], " to ", range_bounds["max"], ". ",
+         "Smallest: ", signif(min(out_of_range[[metric_var]]), 4), ". ",
+         "Largest: ", signif(max(out_of_range[[metric_var]]), 4), ".")
+  }
+}
+
+
+#' Checks that each geography appears only once per year (and subgroup)
+#'
+#' @param data The data that is staged to be read out as the final file.
+#' @param geo Either "place" or "county" depending on the level of data being tested.
+#' @param subgroups A TRUE or FALSE value indicating if the final data has subgroups.
+#'
+#' @returns NULL (throws error if any rows are duplicated)
+#'
+check_duplicates <- function(data, geo, subgroups) {
+
+  # These columns together should identify exactly one row
+  key_cols <- c("year", "state", geo)
+
+  if (isTRUE(subgroups)) {
+    key_cols <- c(key_cols, "subgroup_type", "subgroup")
+  }
+
+  duplicated_keys <- data %>%
+    count(across(all_of(key_cols))) %>%
+    filter(n > 1)
+
+  if (nrow(duplicated_keys) > 0) {
+    stop(nrow(duplicated_keys), " combinations of ", paste(key_cols, collapse = ", "),
+         " appear more than once. First one: ",
+         paste(duplicated_keys[1, key_cols], collapse = ", "), ".")
+  }
+}
+
+
+#' Checks that quality flag columns only contain 1, 2, 3, or NA
+#'
+#' 1 = high quality, 2 = limited issues, 3 = serious issues, and NA = the
+#' metric could not be calculated (see Data Quality Flags in the README).
+#'
+#' @param data The data that is staged to be read out as the final file.
+#'
+#' @returns NULL (throws error if any quality flag has another value)
+#'
+check_quality_flag_values <- function(data) {
+
+  invalid_flags <- data %>%
+    select(ends_with("_quality")) %>%
+    pivot_longer(everything(), names_to = "column", values_to = "flag") %>%
+    filter(!is.na(flag), !flag %in% c(1, 2, 3)) %>%
+    distinct(column, flag)
+
+  if (nrow(invalid_flags) > 0) {
+    stop("Quality flags must be 1, 2, 3, or NA. Found: ",
+         paste0(invalid_flags$column, " = ", invalid_flags$flag, collapse = "; "), ".")
+  }
+}
+
+
+#' Checks that each year has the expected number of geographies
+#'
+#' The expected counts come from the population crosswalks in
+#' geographic-crosswalks/data/, which the combined database starts from.
+#' Some periods accept two counts because metrics label older years in
+#' different ways (see the table below).
+#'
+#' @param data The data that is staged to be read out as the final file.
+#' @param geo Either "place" or "county" depending on the level of data being tested.
+#'
+#' @returns NULL (throws error if any year has an unexpected count)
+#'
+check_row_counts <- function(data, geo) {
+
+  # Accepted number of geographies by year. Each row covers first_year to last_year.
+  expected_counts <- tribble(
+    ~geography, ~first_year, ~last_year, ~accepted,
+    # 2014-2019 crosswalks have Valdez-Cordova, AK (02261): 3,142 counties.
+    # Many metrics use the two areas it split into in 2019 (02063, 02066)
+    # for every year, which gives 3,143.
+    "county",   2014,        2019,       c(3142, 3143),
+    # Valdez-Cordova appears as two areas from 2020 on
+    "county",   2020,        2021,       3143,
+    # Connecticut's 8 counties become 9 planning regions
+    "county",   2022,        Inf,        3144,
+    # 2014-2017 crosswalks have 485 places. Some metrics also report
+    # Macon-Bibb County, GA (1372122) for these years, which gives 486.
+    "place",    2014,        2017,       c(485, 486),
+    # Macon-Bibb joins the place list in 2018
+    "place",    2018,        Inf,        486
+  )
+
+  geographies_per_year <- data %>%
+    distinct(year, state, .data[[geo]]) %>%
+    count(year, name = "n_geographies")
+
+  unexpected_years <- geographies_per_year %>%
+    left_join(
+      filter(expected_counts, geography == geo),
+      join_by(between(year, first_year, last_year))
+    ) %>%
+    filter(!map2_lgl(n_geographies, accepted, `%in%`))
+
+  if (nrow(unexpected_years) > 0) {
+    stop("Unexpected number of geographies in ",
+         paste0(unexpected_years$year, " (", unexpected_years$n_geographies, ")", collapse = ", "),
+         ". See the expected counts in check_row_counts().")
+  }
+}
