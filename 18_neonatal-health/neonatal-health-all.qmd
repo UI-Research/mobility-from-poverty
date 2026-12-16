@@ -39,7 +39,8 @@ set_urbn_defaults(style = "print")
 
 # Create folders for the raw data if they do not exist
 folder_paths <- c(here::here("18_neonatal-health", "data", "all"),
-                  here::here("18_neonatal-health", "data", "subgroups"))
+                  here::here("18_neonatal-health", "data", "subgroups"),
+                  here::here("18_neonatal-health", "data", "state"))
 
 # Check if the folder exists, if not, create it
 lapply(folder_paths, dir.create, recursive = TRUE, showWarnings = FALSE)
@@ -53,6 +54,8 @@ This section provides background for the data used to create this metric, change
 + The code for this metric was previously written in Stata. Vincent Pancini rewrote it in R and simplified it to be more streamlined and intuitive in 2025.
 + This update includes the latest year of data available (2024) as well as all years back to 2016.
 + In the last round of updates, the calculation of the quality value included counties with between [10, 29] low birthweight births as a criterion for a quality value of `2`. We removed that criterion in this round of updates.
+
++ In 2026, we added state (50 states and DC) and national results in Section 10. National results use the totals already in the county extracts. State results need 18 extra CDC WONDER extracts grouped by state.
 
 ## 1.2 Background
 
@@ -1033,4 +1036,444 @@ write_csv(x = final_subgroup,
           )
 )
 
+```
+
+# 10. State and national results
+
+This section adds state-level (50 states and DC) and national results for the share of low birthweight births. We follow the project's state and national standards:
+
++ We calculate state and national values from the raw CDC WONDER counts, not by aggregating the county results above. The county results assign each state's pooled "Unidentified Counties" value to every small county, so adding them up would count those births many times.
++ State files use the columns `year`, `state`, (`subgroup_type`, `subgroup`), then the metric. National files have the same columns without `state`.
++ We use the same metric name, subgroups, confidence interval formula, and suppression rules as the county files, so the three geographies can be compared directly.
+
+## 10.1 Where the raw data come from
+
+**National.** Every county extract downloaded in Section 2 ends with a `Total` row. This row is the national count of births to U.S. residents for that year and subgroup. CDC WONDER calculates it from all records, so it includes births in suppressed counties and in "Unidentified Counties". We use this row directly, so the national results need no extra downloads.
+
+**State.** We can't add up the county rows to get state totals. County cells with 1 to 9 births are shown as "Suppressed", so a sum of county rows would undercount small subgroups (in 2024, up to 165 county cells per subgroup file are suppressed). Instead, we download separate extracts grouped by state. State totals are rarely small enough to be suppressed.
+
+## 10.2 Manually download state extracts from CDC WONDER
+
+Follow the steps in Section 2.1 to open the natality request form. Then create 18 extracts (all births and low birthweight births, for all mothers and for each of the 8 subgroups). Each extract covers every year at once, so a future update only needs to re-download these 18 files with the new year added.
+
+1.  Organize table layout:
+  + Group Results By: State, then By: Year
+  + Measures: Births
+  + Title: "all_births_state" or "lbw_births_state" for the extracts without subgroups, and "all_births_subgrouptype_subgroup_state" or "lbw_births_subgrouptype_subgroup_state" for the subgroups (for example "lbw_births_race_nhblack_state"). Subgroup types and subgroups use the same abbreviations as Section 2.4.
+
+2.  Select maternal residence:
+  + Keep default options (all states)
+
+3.  Select other maternal characteristics:
+  + Keep default options for the extracts without subgroups
+  + For the subgroup extracts, use the same race/ethnicity and mother's education selections as Section 2.4
+
+4.  Select birth characteristics:
+  + Year: every year in the county files (2016 through 2024 for this update)
+  + Infant Birth Weight 12: for "all_births" extracts, select all options except "All Weights" and "Unknown or Not Stated". For "lbw_births" extracts, select only the options under 2500 grams (Section 2.3).
+  + Keep other default options
+
+5.  Other options: same as Section 2.2 (Export Results, Show Totals, Show Zero Values, Show Suppressed Values).
+
+Save the 18 `.txt` files to `18_neonatal-health/data/state`.
+
+## 10.3 Read the national totals from the county extracts
+
+`births_raw` and `births_subgroups_raw` (Section 3) still contain the `Total` row, because only the cleaning step drops rows without a county code. We keep the `Total` row here instead.
+
+```{r national-read-totals}
+national_all <- births_raw |>
+  filter(Notes == "Total") |>
+  mutate(subgroup = "all")
+
+national_subgroups <- births_subgroups_raw |>
+  filter(Notes == "Total")
+
+national_births <- bind_rows(national_all, national_subgroups) |>
+  select(year, birth_type, subgroup, births = Births) |>
+  mutate(births = as.numeric(births)) |>
+  # One column for all births and one for low birthweight births
+  pivot_wider(
+    names_from = birth_type,
+    values_from = births,
+    names_prefix = "births_"
+  )
+
+# Every year should have one row for all mothers and one for each of the 8 subgroups
+stopifnot(all(count(national_births, year)$n == 9))
+stopifnot(!anyNA(national_births$births_all), !anyNA(national_births$births_lbw))
+```
+
+## 10.4 Read the state extracts
+
+The file name tells us the birth type and the subgroup, for example `lbw_births_race_nhblack_state.txt`. We read these from the name with a regular expression instead of a list of `str_detect()` calls, because short codes like "hs" also appear inside other words (b-i-r-t-h-s).
+
+```{r state-read}
+state_paths <- list.files(
+  here::here("18_neonatal-health", "data", "state"),
+  pattern = "[.]txt$",
+  full.names = TRUE
+)
+
+# 2 extracts without subgroups + 16 subgroup extracts
+stopifnot(length(state_paths) == 18)
+
+state_births_raw <- state_paths |>
+  set_names(basename(state_paths)) |>
+  map_dfr(
+    ~ utils::read.delim(.x, colClasses = "character"),
+    .id = "filename"
+  )
+
+# Parse "all_births_state.txt" and "lbw_births_race_nhblack_state.txt"
+filename_parts <- str_match(
+  state_births_raw$filename,
+  "^(all|lbw)_births_(?:(race|momed)_([a-z]+)_)?state[.]txt$"
+)
+
+state_births_raw <- state_births_raw |>
+  mutate(
+    birth_type = filename_parts[, 2],
+    subgroup = coalesce(filename_parts[, 4], "all")
+  )
+
+stopifnot(!anyNA(state_births_raw$birth_type))
+```
+
+Like the county files, each file ends with notes, and "Show Totals" adds a total row for each state and for the whole file. We keep only the rows that have both a state code and a year code.
+
+```{r state-clean}
+state_births <- state_births_raw |>
+  filter(State.Code != "", Year.Code != "", Notes != "Total") |>
+  mutate(
+    year = as.numeric(Year.Code),
+    state = str_pad(State.Code, width = 2, side = "left", pad = "0"),
+    # State counts of 1-9 births are shown as "Suppressed". We keep a flag so that
+    # the missing values are explained, as in the county data.
+    suppressed = Births == "Suppressed",
+    births = if_else(suppressed, NA_real_, as.numeric(Births))
+  ) |>
+  select(year, state, birth_type, subgroup, births, suppressed)
+
+# 50 states and DC in every year, birth type, and subgroup
+state_births |>
+  count(year, birth_type, subgroup) |>
+  pull(n) |>
+  unique() |>
+  identical(51L) |>
+  stopifnot()
+
+state_births |>
+  filter(suppressed) |>
+  count(birth_type, subgroup)
+
+state_births <- state_births |>
+  pivot_wider(
+    id_cols = c(year, state, subgroup),
+    names_from = birth_type,
+    values_from = c(births, suppressed),
+    names_glue = "{.value}_{birth_type}"
+  ) |>
+  mutate(suppressed = suppressed_all | suppressed_lbw) |>
+  select(-suppressed_all, -suppressed_lbw)
+
+stopifnot(all(sort(unique(state_births$year)) == sort(unique(national_births$year))))
+```
+
+## 10.5 Check the state counts against the county extracts and the national totals
+
+The project standards ask us to compare the new geographies with the county data. For counts from the same source, the counties should add up to the state, and the states should add up to the nation.
+
+Because of suppression, we compare against the *raw* county extracts (including each state's "Unidentified Counties" row), not the final county file. For mothers overall, county suppression is rare (one county cell in 2024), so the sums should match except for a handful of births. For subgroups, the county sums can only be equal to or lower than the state counts, and the gap is the suppressed county cells.
+
+```{r check-county-sum}
+county_raw_sums <- bind_rows(
+  births_clean |> mutate(subgroup = "all"),
+  births_subgroups_clean
+) |>
+  mutate(
+    state = str_sub(str_pad(as.character(county_fips), 5, "left", "0"), 1, 2),
+    births = suppressWarnings(as.numeric(births))
+  ) |>
+  group_by(year, state, birth_type, subgroup) |>
+  summarise(county_sum = sum(births, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = birth_type, values_from = county_sum, names_prefix = "county_sum_")
+
+county_state_comparison <- state_births |>
+  left_join(county_raw_sums, by = c("year", "state", "subgroup")) |>
+  mutate(
+    gap_all = births_all - county_sum_all,
+    gap_lbw = births_lbw - county_sum_lbw
+  )
+
+# Mothers overall: the counties should add up to the state, give or take a
+# suppressed cell of 1-9 births. A large gap would mean the state and county
+# extracts were made with different selections.
+county_state_comparison |>
+  filter(subgroup == "all") |>
+  summarise(max_abs_gap_all = max(abs(gap_all)), max_abs_gap_lbw = max(abs(gap_lbw)))
+
+# Subgroups: the county sums are never higher than the state count
+stopifnot(all(county_state_comparison$gap_all >= 0, na.rm = TRUE))
+stopifnot(all(county_state_comparison$gap_lbw >= 0, na.rm = TRUE))
+
+# Largest gaps, as a share of the state count
+county_state_comparison |>
+  mutate(gap_share_lbw = gap_lbw / births_lbw) |>
+  arrange(desc(gap_share_lbw)) |>
+  select(year, state, subgroup, births_lbw, county_sum_lbw, gap_share_lbw) |>
+  head(10)
+```
+
+The 51 states should add up to the national total. The data cover births to U.S. residents, and Puerto Rico and the other territories aren't included in either file, so the sums should match unless a state cell is suppressed.
+
+```{r check-state-sum}
+state_national_comparison <- state_births |>
+  group_by(year, subgroup) |>
+  summarise(
+    state_sum_all = sum(births_all, na.rm = TRUE),
+    state_sum_lbw = sum(births_lbw, na.rm = TRUE),
+    any_suppressed = any(suppressed),
+    .groups = "drop"
+  ) |>
+  left_join(national_births, by = c("year", "subgroup")) |>
+  mutate(
+    gap_all = births_all - state_sum_all,
+    gap_lbw = births_lbw - state_sum_lbw
+  )
+
+state_national_comparison |>
+  filter(gap_all != 0 | gap_lbw != 0)
+
+# Without suppression, states add up to the nation exactly
+state_national_comparison |>
+  filter(!any_suppressed) |>
+  summarise(all_match = all(gap_all == 0 & gap_lbw == 0)) |>
+  pull(all_match) |>
+  stopifnot()
+```
+
+## 10.6 Calculate the rate, quality, and confidence intervals
+
+We use the same rate, confidence interval, and quality rules as the county data, without the parts that only apply to counties:
+
++ The rate is low birthweight births divided by all births. It is missing if all births are fewer than 30 or if either count is suppressed.
++ The county quality rule mostly reflects "Unidentified Counties", which don't exist at the state or national level. So the state and national quality is based on the size of the denominator alone:
+  + `NA` if the rate is missing
+  + `3` if all births are between 30 and 99
+  + `2` if all births are between 100 and 199
+  + `1` if all births are 200 or more
+
+```{r state-national-rates}
+national_births <- national_births |>
+  mutate(suppressed = FALSE)
+
+# Calculate the metric for both geographies at once. National rows have no state.
+state_national_rates <- bind_rows(
+  state = state_births,
+  national = national_births,
+  .id = "geography"
+) |>
+  mutate(
+    rate_low_birth_weight = if_else(
+      births_all >= 30 & !suppressed,
+      births_lbw / births_all,
+      NA_real_
+    ),
+    rate_low_birth_weight_quality = case_when(
+      is.na(rate_low_birth_weight) ~ NA_real_,
+      births_all < 100 ~ 3,
+      births_all < 200 ~ 2,
+      TRUE ~ 1
+    ),
+    # Same normal-approximation interval as Section 8
+    margin = 1.96 * sqrt(rate_low_birth_weight * (1 - rate_low_birth_weight) / births_all),
+    rate_low_birth_weight_lb = rate_low_birth_weight - margin,
+    rate_low_birth_weight_ub = rate_low_birth_weight + margin
+  ) |>
+  select(-margin)
+
+state_national_rates |>
+  count(geography, rate_low_birth_weight_quality)
+
+# Test 1 from Section 8.1: B * p >= 5. Rows that fail it have so few low
+# birthweight births that the normal approximation is weak.
+state_national_rates |>
+  filter(rate_low_birth_weight * births_all < 5) |>
+  select(geography, year, state, subgroup, births_all, births_lbw)
+```
+
+```{r state-national-ci-tests}
+testthat::test_that("Bounds are missing exactly when the rate is missing", {
+  testthat::expect_identical(
+    is.na(state_national_rates$rate_low_birth_weight),
+    is.na(state_national_rates$rate_low_birth_weight_lb)
+  )
+})
+
+testthat::test_that("Bounds are on either side of the rate and between 0 and 1", {
+  rates <- state_national_rates |>
+    filter(!is.na(rate_low_birth_weight), rate_low_birth_weight > 0)
+  testthat::expect_true(all(rates$rate_low_birth_weight_lb < rates$rate_low_birth_weight))
+  testthat::expect_true(all(rates$rate_low_birth_weight_ub > rates$rate_low_birth_weight))
+  testthat::expect_true(all(rates$rate_low_birth_weight_lb > 0 & rates$rate_low_birth_weight_ub < 1))
+})
+```
+
+## 10.7 Compare the rates across geographies
+
+The project standards also ask us to compare shares and rates with a weighted average of county values. Here, the births-weighted average of county rates is the same as the county counts added up, which we already checked in Section 10.5. So instead we check that state rates are in a sensible range around the national rate and look at their distribution.
+
+```{r state-national-distribution}
+national_rates <- state_national_rates |>
+  filter(geography == "national") |>
+  select(year, subgroup, national_rate = rate_low_birth_weight)
+
+state_national_rates |>
+  filter(geography == "national") |>
+  select(year, subgroup, rate_low_birth_weight) |>
+  pivot_wider(names_from = subgroup, values_from = rate_low_birth_weight)
+
+state_national_rates |>
+  filter(geography == "state") |>
+  left_join(national_rates, by = c("year", "subgroup")) |>
+  ggplot(aes(x = factor(year), y = rate_low_birth_weight)) +
+  geom_boxplot(outlier.size = 0.8) +
+  geom_point(aes(y = national_rate), color = "#fdbf11", size = 2) +
+  facet_wrap(~ subgroup) +
+  labs(
+    title = "State rates of low birthweight births (boxes) and the national rate (yellow)",
+    x = NULL,
+    y = "Share of births under 2,500 grams"
+  )
+
+# States with the highest and lowest rates for mothers overall in the latest year
+state_national_rates |>
+  filter(geography == "state", subgroup == "all", year == max(year)) |>
+  arrange(rate_low_birth_weight) |>
+  slice(c(1:3, (n() - 2):n())) |>
+  select(year, state, rate_low_birth_weight, births_all)
+```
+
+## 10.8 Format and write out the state and national files
+
+We use the same subgroup labels as the county subgroup file.
+
+```{r state-national-labels}
+subgroup_labels <- tribble(
+  ~subgroup, ~subgroup_type, ~subgroup_label,
+  "all", "all", "All",
+  "nhwhite", "race-ethnicity", "White, Non-Hispanic",
+  "nhblack", "race-ethnicity", "Black, Non-Hispanic",
+  "hisp", "race-ethnicity", "Hispanic",
+  "nhother", "race-ethnicity", "Other Races and Ethnicities",
+  "lths", "mothers-education", "Less than High School",
+  "hs", "mothers-education", "GED/High School Degree",
+  "somecol", "mothers-education", "Some College",
+  "baplus", "mothers-education", "College Degree or Higher"
+)
+
+state_national_final <- state_national_rates |>
+  left_join(subgroup_labels, by = "subgroup") |>
+  mutate(subgroup = subgroup_label) |>
+  select(
+    geography,
+    year,
+    state,
+    subgroup_type,
+    subgroup,
+    rate_low_birth_weight,
+    rate_low_birth_weight_lb,
+    rate_low_birth_weight_ub,
+    rate_low_birth_weight_quality
+  )
+
+stopifnot(!anyNA(state_national_final$subgroup))
+```
+
+```{r state-national-final}
+final_all_state <- state_national_final |>
+  filter(geography == "state", subgroup_type == "all") |>
+  select(-geography, -subgroup_type, -subgroup) |>
+  arrange(year, state)
+
+final_subgroup_state <- state_national_final |>
+  filter(geography == "state") |>
+  select(-geography) |>
+  arrange(year, state, subgroup_type, subgroup)
+
+final_all_national <- state_national_final |>
+  filter(geography == "national", subgroup_type == "all") |>
+  select(-geography, -state, -subgroup_type, -subgroup) |>
+  arrange(year)
+
+final_subgroup_national <- state_national_final |>
+  filter(geography == "national") |>
+  select(-geography, -state) |>
+  arrange(year, subgroup_type, subgroup)
+
+# 51 state rows and 1 national row per year
+stopifnot(all(count(final_all_state, year)$n == 51))
+stopifnot(all(count(final_all_national, year)$n == 1))
+```
+
+```{r evaluate-state-national}
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_overall_state.csv",
+  data = final_all_state,
+  geography = "state",
+  subgroups = FALSE,
+  confidence_intervals = TRUE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_race-ethnicity_state.csv",
+  data = filter(final_subgroup_state, subgroup_type != "mothers-education"),
+  geography = "state",
+  subgroups = TRUE,
+  confidence_intervals = TRUE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_mothers-education_state.csv",
+  data = filter(final_subgroup_state, subgroup_type != "race-ethnicity"),
+  geography = "state",
+  subgroups = TRUE,
+  confidence_intervals = TRUE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_overall_national.csv",
+  data = final_all_national,
+  geography = "national",
+  subgroups = FALSE,
+  confidence_intervals = TRUE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_race-ethnicity_national.csv",
+  data = filter(final_subgroup_national, subgroup_type != "mothers-education"),
+  geography = "national",
+  subgroups = TRUE,
+  confidence_intervals = TRUE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_low_birth_mothers-education_national.csv",
+  data = filter(final_subgroup_national, subgroup_type != "race-ethnicity"),
+  geography = "national",
+  subgroups = TRUE,
+  confidence_intervals = TRUE
+)
+```
+
+The file names follow the county files, with `state` or `national` in place of `county`.
+
+```{r write-state-national}
+final_folder <- here::here("18_neonatal-health", "data", "final")
+
+write_csv(final_all_state, file.path(final_folder, "rate_low_birth_weight_metric_all_state.csv"))
+write_csv(final_subgroup_state, file.path(final_folder, "rate_low_birth_weight_metric_subgroup_state.csv"))
+write_csv(final_all_national, file.path(final_folder, "rate_low_birth_weight_metric_all_national.csv"))
+write_csv(final_subgroup_national, file.path(final_folder, "rate_low_birth_weight_metric_subgroup_national.csv"))
 ```
