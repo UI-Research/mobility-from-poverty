@@ -1,0 +1,219 @@
+---
+title: "Employment Opportunities: State and National Calculations"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: show
+params:
+  year: "2024"
+  ipums_extract_date: "01-20-26"
+  ipums_repwt_extract_date: "01-20-26"
+  intermediate_dir: null
+---
+
+## Housekeeping
+
+```{r}
+library(tidyverse)
+library(ipumsr)
+library(aws.s3)
+
+source(here::here("functions", "API", "extract_ipums_aws.R"))
+source(here::here("functions", "API", "ipums_repwt_employment_aws.R"))
+source(here::here("01_employment-opportunities", "R", "calc_state_national.R"))
+
+s3_dir <- "metric_name/data/acs"
+my_bucket <- "mobility-from-poverty-test"
+ipums_extract_date <- gsub("-", "_", params$ipums_extract_date, fixed = TRUE)
+ipums_repwt_extract_date <- gsub("-", "_", params$ipums_repwt_extract_date, fixed = TRUE)
+```
+
+## Read and join ACS data
+
+Process one year at a time using the same one-year ACS person and replicate
+weight extracts as the county overall metric. The intended years are 2014-2019
+and 2021-2024. The extract functions require the existing IPUMS and AWS access.
+Set both date parameters to `01-13-25` for the existing 2014-2019 and
+2021-2023 extracts, or `01-20-26` for the 2024 extracts. Hyphens keep
+Quarto from interpreting the dates as numbers; the extract keys use underscores.
+
+```{r}
+acs_surveys <- list(paste0("us", params$year, "a"))
+message(
+  "ACS year: ", params$year,
+  "; person extract date: ", ipums_extract_date,
+  "; replicate weight extract date: ", ipums_repwt_extract_date
+)
+
+acs <- extract_ipums_aws(
+  extract_name = paste0("umf_data_", params$year, "_1year_acs"),
+  extract_date = ipums_extract_date,
+  extract_description = paste0(
+    "Microdata pull for Mobility Metric Predictors. American Community Survey, overall,",
+    params$year, " (1-year)."
+  ),
+  survey = acs_surveys
+) %>%
+  filter(age >= 25, age <= 54) %>%
+  select(
+    sample, cbserial, cbpernum, year, statefip, age, gq, empstat, race, hispan, sex,
+    diffcare, diffsens, diffmob, diffphys, diffrem,
+    perwt, vacancy
+  )
+
+repwts <- ipums_repwt_employment_aws(
+  extract_name = paste0("employment_replicate_weights", params$year, "_1year"),
+  extract_date = ipums_repwt_extract_date,
+  extract_description = paste0(
+    "Person replicate weights for Employment Opportunities Metric Predictors. ",
+    "American Community Survey, ", params$year, " (1-year)."
+  ),
+  survey = acs_surveys
+) %>%
+  select(-unique_person_id) %>%
+  mutate(weights_matched = TRUE)
+
+person_key <- c("sample", "cbserial", "cbpernum")
+stopifnot(
+  !anyNA(acs[person_key]),
+  !anyDuplicated(acs[person_key]),
+  !anyNA(repwts[person_key]),
+  !anyDuplicated(repwts[person_key]),
+  nrow(acs) == nrow(repwts)
+)
+acs_combined <- left_join(acs, repwts, by = person_key, relationship = "one-to-one")
+stopifnot(!anyNA(acs_combined$weights_matched))
+acs_combined <- select(acs_combined, -weights_matched)
+rm(acs, repwts)
+```
+
+## Prepare person records
+
+Match the existing metric's age, household, employment, and subgroup
+definitions. The U.S. sample excludes Puerto Rico, consistent with the county
+and place lists. Use original person and replicate weights; no geographic
+crosswalk or allocation factor is needed.
+
+```{r}
+stopifnot(all(acs_combined$year == as.integer(params$year)))
+stopifnot(all(acs_combined$vacancy == 0))
+acs_clean <- prepare_state_national(acs_combined)
+rm(acs_combined)
+gc()
+
+count(acs_clean, year, employed)
+count(acs_clean, subgroup_race)
+count(acs_clean, subgroup_gender)
+count(acs_clean, subgroup_disability)
+```
+
+## Calculate estimates
+
+Calculate overall estimates by state and for the nation, and national estimates
+by race/ethnicity, gender, and disability. These are one-year estimates and
+are not directly comparable to the existing five-year subgroup series.
+Replicate-weight confidence intervals use the existing JK1 survey settings.
+They use the existing `survey_mean()` default of 95% confidence; replicate
+totals and the survey degrees of freedom are calculated in chunks to reduce
+memory use.
+Cells with fewer than 30 unweighted person records are suppressed, matching
+the existing sample-size threshold without PUMA allocation.
+
+```{r}
+results <- calc_state_national(acs_clean)
+results$state
+results$national
+results$national_subgroups
+```
+
+Check the coverage and independently recalculate the weighted overall means.
+The one-year U.S. sample should contain the 50 states and the District of
+Columbia. All eight expected national subgroup categories should be present.
+
+```{r}
+expected_subgroups <- tibble(
+  subgroup_type = c(rep("race-ethnicity", 4), rep("gender", 2), rep("disability", 2)),
+  subgroup = c(
+    "Hispanic", "White, Non-Hispanic", "Black, Non-Hispanic",
+    "Other Races and Ethnicities", "Male", "Female",
+    "With Disability", "Without Disability"
+  )
+)
+state_check <- acs_clean %>%
+  group_by(year, statefip) %>%
+  summarise(
+    expected = weighted.mean(employed, perwt),
+    weighted_employed = sum(perwt * employed),
+    weighted_population = sum(perwt),
+    .groups = "drop"
+  ) %>%
+  inner_join(results$state, by = c("year", "statefip"))
+subgroup_check <- imap_dfr(
+  c("race-ethnicity" = "subgroup_race", "gender" = "subgroup_gender",
+    "disability" = "subgroup_disability"),
+  function(column, type) {
+    acs_clean %>%
+      filter(!is.na(.data[[column]])) %>%
+      group_by(subgroup = .data[[column]]) %>%
+      summarise(expected = weighted.mean(employed, perwt), .groups = "drop") %>%
+      mutate(subgroup_type = type)
+  }
+) %>%
+  inner_join(results$national_subgroups, by = c("subgroup_type", "subgroup"))
+all_results <- bind_rows(results$state, results$national, results$national_subgroups)
+
+stopifnot(
+  nrow(results$state) == 51,
+  nrow(state_check) == 51,
+  nrow(results$national) == 1,
+  nrow(results$national_subgroups) == nrow(expected_subgroups),
+  nrow(subgroup_check) == nrow(expected_subgroups),
+  nrow(anti_join(expected_subgroups, results$national_subgroups,
+                 by = c("subgroup_type", "subgroup"))) == 0,
+  isTRUE(all.equal(state_check$expected, state_check$share_employed)),
+  isTRUE(all.equal(
+    sum(results$state$weighted_employed) / sum(results$state$weighted_population),
+    results$national$share_employed
+  )),
+  isTRUE(all.equal(subgroup_check$expected, subgroup_check$share_employed)),
+  isTRUE(all.equal(
+    weighted.mean(acs_clean$employed, acs_clean$perwt),
+    results$national$share_employed
+  )),
+  all(is.finite(all_results$share_employed)),
+  all(is.finite(all_results$share_employed_lb)),
+  all(is.finite(all_results$share_employed_ub)),
+  all(all_results$share_employed_lb >= 0),
+  all(all_results$share_employed_lb <= all_results$share_employed),
+  all(all_results$share_employed <= all_results$share_employed_ub),
+  all(all_results$share_employed_ub <= 1)
+)
+```
+
+## Save annual calculations
+
+The longitudinal runner supplies a temporary directory for validated annual
+results. A standalone render does not write data. The runner grades and
+evaluates all final CSVs before writing them and generates a quality-check report.
+Run the following from the project root to regenerate them:
+
+```{r}
+#| eval: false
+source(here::here("01_employment-opportunities", "R", "run_state_national_years.R"))
+```
+
+The runner writes state overall, national overall, and three national subgroup
+CSVs to `data/final`. Each subgroup file includes its national overall row for
+each year. Its quality report documents estimate distributions, row counts,
+missingness, bounds, grades, and state/county comparisons.
+
+```{r}
+if (!is.null(params$intermediate_dir)) {
+  stopifnot(dir.exists(params$intermediate_dir))
+  saveRDS(
+    results,
+    file.path(params$intermediate_dir, paste0("employment_", params$year, ".rds"))
+  )
+}
+```
