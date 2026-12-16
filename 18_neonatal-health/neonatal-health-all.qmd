@@ -1048,9 +1048,9 @@ This section adds state-level (50 states and DC) and national results for the sh
 
 ## 10.1 Where the raw data come from
 
-**National.** Every county extract downloaded in Section 2 ends with a `Total` row. This row is the national count of births to U.S. residents for that year and subgroup. CDC WONDER calculates it from all records, so it includes births in suppressed counties and in "Unidentified Counties". We use this row directly, so the national results need no extra downloads.
+**National.** Almost every county extract downloaded in Section 2 ends with a `Total` row. This row is the national count of births to U.S. residents for that year and subgroup. CDC WONDER calculates it from all records, so it includes births in suppressed counties and in "Unidentified Counties". We use this row directly. Five extracts were downloaded without "Show Totals", so they have no `Total` row. For those, we add up the state counts instead (Section 10.4).
 
-**State.** We can't add up the county rows to get state totals. County cells with 1 to 9 births are shown as "Suppressed", so a sum of county rows would undercount small subgroups (in 2024, up to 165 county cells per subgroup file are suppressed). Instead, we download separate extracts grouped by state. State totals are rarely small enough to be suppressed.
+**State.** We can't add up the county rows to get state totals. County cells with 1 to 9 births are shown as "Suppressed", so a sum of county rows would undercount small subgroups (in 2024, up to 164 county cells per subgroup file are suppressed). Instead, we download separate extracts grouped by state. State totals are rarely small enough to be suppressed.
 
 ## 10.2 Manually download state extracts from CDC WONDER
 
@@ -1101,7 +1101,11 @@ national_births <- bind_rows(national_all, national_subgroups) |>
 
 # Every year should have one row for all mothers and one for each of the 8 subgroups
 stopifnot(all(count(national_births, year)$n == 9))
-stopifnot(!anyNA(national_births$births_all), !anyNA(national_births$births_lbw))
+
+# These rows come from extracts downloaded without "Show Totals". We fill them in
+# after we read the state extracts.
+national_births |>
+  filter(is.na(births_all) | is.na(births_lbw))
 ```
 
 ## 10.4 Read the state extracts
@@ -1180,11 +1184,35 @@ state_births <- state_births |>
 stopifnot(all(sort(unique(state_births$year)) == sort(unique(national_births$year))))
 ```
 
+Now we fill in the national totals that are missing from the county extracts. Section 10.5 shows that the states add up exactly to the CDC WONDER national total whenever no state is suppressed, so the sum of states is the same number the `Total` row would have shown.
+
+```{r national-fill-totals}
+state_sums <- state_births |>
+  group_by(year, subgroup) |>
+  # No na.rm here: if a state is suppressed, the sum would be too low, so we want
+  # it to stay missing and stop the code below.
+  summarise(
+    state_sum_all = sum(births_all),
+    state_sum_lbw = sum(births_lbw),
+    .groups = "drop"
+  )
+
+national_births <- national_births |>
+  left_join(state_sums, by = c("year", "subgroup")) |>
+  mutate(
+    births_all = coalesce(births_all, state_sum_all),
+    births_lbw = coalesce(births_lbw, state_sum_lbw)
+  ) |>
+  select(-state_sum_all, -state_sum_lbw)
+
+stopifnot(!anyNA(national_births$births_all), !anyNA(national_births$births_lbw))
+```
+
 ## 10.5 Check the state counts against the county extracts and the national totals
 
 The project standards ask us to compare the new geographies with the county data. For counts from the same source, the counties should add up to the state, and the states should add up to the nation.
 
-Because of suppression, we compare against the *raw* county extracts (including each state's "Unidentified Counties" row), not the final county file. For mothers overall, county suppression is rare (one county cell in 2024), so the sums should match except for a handful of births. For subgroups, the county sums can only be equal to or lower than the state counts, and the gap is the suppressed county cells.
+Because of suppression, we compare against the *raw* county extracts (including each state's "Unidentified Counties" row), not the final county file. For mothers overall, no county cells are suppressed, so the sums should match exactly. For subgroups, the county sums can only be equal to or lower than the state counts, and the gap is the suppressed county cells.
 
 ```{r check-county-sum}
 county_raw_sums <- bind_rows(
@@ -1206,9 +1234,8 @@ county_state_comparison <- state_births |>
     gap_lbw = births_lbw - county_sum_lbw
   )
 
-# Mothers overall: the counties should add up to the state, give or take a
-# suppressed cell of 1-9 births. A large gap would mean the state and county
-# extracts were made with different selections.
+# Mothers overall: the counties should add up to the state exactly. A gap would
+# mean the state and county extracts were made with different selections.
 county_state_comparison |>
   filter(subgroup == "all") |>
   summarise(max_abs_gap_all = max(abs(gap_all)), max_abs_gap_lbw = max(abs(gap_lbw)))
