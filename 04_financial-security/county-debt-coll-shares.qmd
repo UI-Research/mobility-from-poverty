@@ -17,10 +17,10 @@ editor_options:
 ## Overview
 
 This document processes county-level debt in collections data from the 
-Urban Institute's **Debt in America** project for years 2018, 2022, 2023, and 2025. 
+Urban Institute's **Debt in America** project for years 2018, 2022, 2023, 2025, and 2026. 
 The processed data is used for the Upward Mobility Metrics Dashboard.
 
-**Data Source**: [Debt in America Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2025)
+**Data Source**: [Debt in America Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2026)
 
 **Key Methodology Changes Across Years:**
 
@@ -28,20 +28,51 @@ The processed data is used for the Upward Mobility Metrics Dashboard.
 - **2023**: 50% threshold (not comparable to 2022 for racial subgroups), 4% sample,
 overall
 - **2025**: Same as 2023 methodology
+- **2026**: Same as 2023 methodology (credit bureau data from August 2026)
 
 
 **Important Notes:**
 
 - **Connecticut**: Debt in America does not have data for CT planning regions
-in 2023/2025 data, only original counties
+in 2023/2025/2026 data, only original counties
+- **2025 and 2026 Data**: The 2025 Debt in America files are no longer available
+online, so the raw 2025 and 2026 files are read from snapshot copies on Box
+(see [Box Drive Setup](#box-drive-setup) below)
 - **Medical Debt Reporting**: Starting in 2022, the three nationwide 
 credit-reporting companies made significant changes to medical debt reporting.
 These changes reduced the share of people with medical debt in collections
 *reported on their credit records* but not necessarily the share of people 
 with *actual* medical debt in collections. Because of this we removed the medical debt metric in 2026.
 
-For more details, see the [Technical Appendix](https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2025/11/19/Debt%20in%20America%20Technical%20Appendix%202025.pdf)
+For more details, see the [Technical Appendix](https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2026/11/09/Debt%20in%20America%20Technical%20Appendix%202026.pdf)
 
+## Box Drive Setup
+
+The raw 2025 and 2026 Debt in America files are stored on Box at:
+
+- `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/August 2025`
+- `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/November 2026`
+
+This document finds these folders using the `BOX_DIR` environment variable,
+which must point to the root of your Box Drive folder (the folder that
+contains `Data/`). To set it up:
+
+1. Install [Box Drive] and sign in with your Urban Institute account. Make sure you have access to the
+`Data/UMI Raw Data` folder. Contact helpdesk if you don't have Box Drive installed.
+2. Find the local path to your Box Drive folder. On Windows this is usually
+`C:/Users/<your-username>/Box`; on Mac it is usually
+`~/Library/CloudStorage/Box-Box`.
+3. Open your user-level `.Renviron` file by running
+`usethis::edit_r_environ()` in R (or open `~/.Renviron` in a text editor).
+4. Add a line like the following, using forward slashes and no trailing slash:
+
+    ```
+    BOX_DIR=C:/Users/<your-username>/Box
+    ```
+
+5. Save the file and restart R. Confirm the setup with
+`Sys.getenv("BOX_DIR")` and `dir.exists(box_debt_path)` after running the
+setup chunk below.
 
 ```{r setup}
 library(tidyverse)
@@ -51,6 +82,19 @@ library(here)
 
 # Set output path
 output_path <- here("04_financial-security/final")
+
+# Box Drive location of archived raw Debt in America files
+box_dir <- Sys.getenv("BOX_DIR")
+if (box_dir == "") {
+  stop("BOX_DIR is not set. See the 'Box Drive Setup' section of this document.")
+}
+
+box_debt_path <- file.path(
+  box_dir, "Data/UMI Raw Data/Metrics_2026_round/04_financial-security"
+)
+if (!dir.exists(box_debt_path)) {
+  stop(glue("Box folder not found: {box_debt_path}. Check that BOX_DIR is correct and Box Drive is running."))
+}
 ```
 
 ## Helper Function
@@ -198,34 +242,36 @@ message("✓ Successfully processed 2023 debt collections data (overall + medica
 ```
 
 
-## 2025 Data (Overall + Medical)
+## 2025 Data (Overall Only)
 
-**Source**: Direct download from Debt in America (data from August 2025, 
-released November 2024)
-
-**Output Files**: 4 files (race-ethnicity breakdown + "All" only for both overall and medical)
+**Source**: Debt in America (credit bureau data from August 2025, released 
+November 2025). These files are no longer available on the Urban Data Catalog, 
+so we read the archived copy saved on Box Drive.
 
 ```{r data-2025}
-# Process both overall and medical debt categories
-debt_categories_2025 <- c("Overall", "Medical")  # Note: Titlecase for 2025
+data_2025 <-
+  read_excel(file.path(
+    box_debt_path, "August 2025", "Debt in America County-Level Overall Debt.xlsx"
+  )) |>
+  process_debt_data(year = 2025, category = "overall")
 
-data_2025 <- map(debt_categories_2025, \(category) {
-  temp_file <- tempfile(fileext = ".xlsx")
-  download.file(
-    url = glue("https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2025/11/19/Debt%20in%20America%20County-Level%20{category}%20Debt.xlsx"),
-    destfile = temp_file,
-    mode = "wb"
-  )
-  
-  df <- read_excel(temp_file) |>
-    process_debt_data(year = 2025, category = tolower(category))
-  
-  unlink(temp_file)
-  return(df)
-}) |>
-  bind_rows()
+message("✓ Successfully processed 2025 debt collections data (overall only)")
+```
 
-message("✓ Successfully processed 2025 debt collections data (overall + medical)")
+## 2026 Data (Overall Only)
+
+**Source**: Debt in America (credit bureau data from August 2026, released 
+November 2026), read from the archived copy saved on Box Drive. The same file is 
+also available from the [Debt in America 2026 Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2026).
+
+```{r data-2026}
+data_2026 <-
+  read_excel(file.path(
+    box_debt_path, "November 2026", "Debt in America County-Level Overall Debt.xlsx"
+  )) |>
+  process_debt_data(year = 2026, category = "overall")
+
+message("✓ Successfully processed 2026 debt collections data (overall only)")
 ```
 
 ### 2018 files
@@ -267,7 +313,8 @@ debt_overall <- bind_rows(
   data_2018,
   data_2022,
   data_2023 |> filter(category == "overall"),
-  data_2025 |> filter(category == "overall")
+  data_2025,
+  data_2026
 ) |>
   select(-category)
 
@@ -295,7 +342,7 @@ Detail:
 
  - *Metric: Debt in Collections* 
  - *Tester: Manuel Alcalá Kovalski*
- - *Test date: November 2025*
+ - *Test date: December 2026*
 
 # Run Test
 
