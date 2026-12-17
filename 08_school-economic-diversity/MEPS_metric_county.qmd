@@ -57,7 +57,8 @@ source(here::here("functions", "testing", "evaluate_final_data.R"))
 Read in the county crosswalk file 
 
 ```{r}
-county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv"))
+county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) %>% 
+  filter(year <= year_ed)
 ```
 
 Now read in the necessary CCD district data
@@ -80,7 +81,8 @@ if (!file.exists(input_files)) {
                                        subtopic = 'race',
                                        filters = list(year = 2014:year_ed,
                                                       grade = 99),
-                                       add_labels = TRUE) %>% 
+                                       add_labels = TRUE,
+                                       csv = T) %>% 
     select(sex, enrollment, year, ncessch, ncessch_num, leaid, fips, race) 
   
   write_rds(education_data, input_files)
@@ -126,7 +128,8 @@ if (!file.exists(input_files)) {
                          source = 'ccd', 
                          topic = 'directory',
                          filters = list(year = 2014:year_ed),
-                         add_labels = FALSE) %>% 
+                         add_labels = FALSE,
+                         csv = T) %>% 
     select(enrollment, year, ncessch, county_code)
   write_rds(ccd_directory, input_files)
 }  else {
@@ -137,28 +140,21 @@ if (!file.exists(input_files)) {
 
 ### Meps data
 
-Read in the latest MEPS data (using temporary internal Urban data while the Ed Portal is being updated)
+Download the latest MEPs from  the ed portal for all years going back to 2014.
 
 ```{r}
-meps <- read_dta(here::here("08_school-economic-diversity/data/raw/", "Abrv Set of Portal Variables.dta")) %>% 
+input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
+
+ if(!file.exists(input_files)) {
+   meps <- get_education_data(level = 'schools', 
+                          source = 'meps', 
+                          filters = list(year = 2014:year_meps),
+                          csv = T) %>% 
   select(year, ncessch, meps_poverty_pct)
-```
-
-
-For future users - download when latest MEPs is available on the ed portal (remove comments from the line of code below)
-
-```{r}
-#input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
-
-# if(!file.exists(input_files)) {
-#   meps <- get_education_data(level = 'schools', 
-#                          source = 'meps', 
-#                          filters = list(year = 2014:year_meps)) %>% 
-#  select(year, ncessch, meps_poverty_pct)
-#   write_rds(meps, input_files)
-# }  else {
-#     meps <- read_rds(input_files)
-# }
+   write_rds(meps, input_files)
+ }  else {
+     meps <- read_rds(input_files)
+ }
 
 ```
 
@@ -347,7 +343,92 @@ meps_county_clean <- meps_county_geo %>%
          share_meps20_hispanic_quality = case_when(enrollment_hisp >= 30 & !is.na(share_meps20_hispanic) ~ 1,
                                           enrollment_hisp >= 15 & !is.na(share_meps20_hispanic) ~ 2,
                                           !is.na(share_meps20_hispanic) ~ 3,
-                                          TRUE ~ NA_integer_)) %>% 
+                                          TRUE ~ NA_integer_)) 
+```
+
+
+Some counties see large fluctuations in the MEPs share year over year, possibly due to school redistricting. 
+
+Check these large fluctuations by data quality and year.
+
+```{r}
+meps_changes <- meps_county_clean %>%
+  group_by(state, county) %>%
+  arrange(state, county, year) %>% 
+  mutate(across(contains("meps"), .fns = (~abs(.x-lag(.x))), .names = "{.col}_lag"))
+
+```
+
+Summary stats on yoy absolute changes by school year. These are in percentage points.
+
+All observations
+
+```{r}
+meps_changes %>% 
+  filter(year > 2014) %>% 
+  group_by(year) %>% 
+  summarise(avg_change_white = mean(share_meps20_white_lag, na.rm = TRUE),
+            med_change_white = median(share_meps20_white_lag, na.rm = TRUE),
+            avg_change_black = mean(share_meps20_black_lag, na.rm = TRUE),
+            med_change_black = median(share_meps20_black_lag, na.rm = TRUE),
+            avg_change_hisp = mean(share_meps20_hispanic_lag, na.rm = TRUE),
+            med_change_hisp = median(share_meps20_hispanic_lag, na.rm = TRUE))
+```
+
+
+Look at the different variables by data quality flag. For all groups average YOY change is highest in quality 3 but the median is almost always zero, indiciating these are counties that likely had no observations of students of that race/eth in prior years.
+
+Black
+
+```{r}
+meps_changes %>% 
+  filter(year > 2014, !is.na(share_meps20_black_quality)) %>%
+  rename(quality = share_meps20_black_quality) %>% 
+  group_by(year, quality) %>% 
+  summarise(avg_change_black = mean(share_meps20_black_lag, na.rm = TRUE),
+            med_change_black = median(share_meps20_black_lag, na.rm = TRUE)) %>% 
+  pivot_wider(names_from = quality, values_from = c(avg_change_black, med_change_black))
+```
+
+White
+
+```{r}
+meps_changes %>% 
+  filter(year > 2014, !is.na(share_meps20_white_quality)) %>%
+  rename(quality = share_meps20_white_quality) %>% 
+  group_by(year, quality) %>% 
+  summarise(avg_change_white = mean(share_meps20_white_lag, na.rm = TRUE),
+            med_change_white = median(share_meps20_white_lag, na.rm = TRUE)) %>% 
+  pivot_wider(names_from = quality, values_from = c(avg_change_white, med_change_white))
+```
+
+Hispanic
+
+```{r}
+meps_changes %>% 
+  filter(year > 2014, !is.na(share_meps20_hispanic_quality)) %>%
+  rename(quality = share_meps20_hispanic_quality) %>% 
+  group_by(year, quality) %>% 
+  summarise(avg_change_hispanic = mean(share_meps20_hispanic_lag, na.rm = TRUE),
+            med_change_hispanic = median(share_meps20_hispanic_lag, na.rm = TRUE)) %>% 
+  pivot_wider(names_from = quality, values_from = c(avg_change_hispanic, med_change_hispanic))
+```
+
+Create a rule for suppression based   changes in MEPs share. If over the change in students that qualifies towards the MEPs share accounts for over half of the enrolled population for that group we give it a data quality of 3.
+
+```{r}
+meps_county_clean <- meps_changes %>% 
+  mutate(share_meps20_white_quality = case_when((share_meps20_white_lag*enrollment_black)/enrollment_white > 0.5 ~ 3,
+                                          TRUE ~ share_meps20_white_quality ),
+         share_meps20_black_quality = case_when((share_meps20_black_lag*enrollment_black)/enrollment_black > 0.5 ~ 3,
+                                          TRUE ~ share_meps20_black_quality),
+         share_meps20_hispanic_quality = case_when((share_meps20_hispanic_lag*enrollment_hisp)/enrollment_hisp > 0.5 ~ 3,
+                                          TRUE ~ share_meps20_hispanic_quality)) 
+```
+
+
+```{r}
+meps_county_clean <- meps_county_clean %>% 
   select(year, state, county, share_meps20_black, share_meps20_black_quality, share_meps20_hispanic, share_meps20_hispanic_quality,
          share_meps20_white, share_meps20_white_quality) %>% 
   filter(!year %in% c(2023))
@@ -358,10 +439,60 @@ Sort by year, state and county
 ```{r}
 meps_county_clean <- meps_county_clean %>% 
   arrange(year, state, county)
-
 ```
 
 ## Run quality checks and write out 
+
+### MEPS 2.0 Comparison
+
+In 2025 MEPS was updated to version 2.0. Compare this updated version with the historical results for select counties to see changes.
+
+```{r}
+old_data <- data.table::fread(paste0(here::here(), "/data/11_mobility-metrics_county_longitudinal.csv")) %>% 
+  select(year, county, state, starts_with("share_meps")) %>% 
+  mutate(county = str_pad(county, 3, pad = "0"),
+         state = str_pad(state, 2, pad = "0"))
+```
+
+Compare county results for 2014, 2016, 2018, and 2022 by race/ethnicity.
+Each point represents a county with nonmissing shares in both versions; the dashed
+diagonal indicates no change between the old and new MEPS data.
+
+```{r}
+#| fig-width: 12
+#| fig-height: 9
+
+meps_share_vars <- c("share_meps20_black", "share_meps20_hispanic", "share_meps20_white")
+
+meps_county_comparison <- meps_county_clean %>% 
+  filter(year %in% c(2014, 2016, 2018, 2022)) %>% 
+  select(year, state, county, all_of(meps_share_vars)) %>% 
+  pivot_longer(all_of(meps_share_vars), names_to = "metric", values_to = "new_share") %>% 
+  inner_join(
+    old_data %>% 
+      filter(year %in% c(2014, 2016, 2018, 2022)) %>% 
+      select(year, state, county, all_of(meps_share_vars)) %>% 
+      pivot_longer(all_of(meps_share_vars), names_to = "metric", values_to = "old_share"),
+    by = c("year", "state", "county", "metric")
+  ) %>% 
+  filter(is.finite(old_share), is.finite(new_share)) %>% 
+  mutate(race_ethnicity = recode(metric,
+                                share_meps20_black = "Black",
+                                share_meps20_hispanic = "Hispanic",
+                                share_meps20_white = "White"))
+
+ggplot(meps_county_comparison, aes(x = old_share, y = new_share)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  geom_point(alpha = 0.3, size = 0.8, color = "blue") +
+  facet_grid(race_ethnicity ~ year) +
+  scale_x_continuous(labels = label_percent(), limits = c(0, 1)) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 1)) +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "County MEPS shares: old vs. new data",
+       x = "Old MEPS share", y = "New MEPS share")
+
+```
 
 Check missingness for each variable  
 Missingness is generally reflective of counties missing data from the merge to the crosswalk rather that MEPS missing data (see line 164)
