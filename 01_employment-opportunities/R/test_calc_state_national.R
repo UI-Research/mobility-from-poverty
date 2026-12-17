@@ -1,7 +1,20 @@
 library(tidyverse)
 
-source(here::here("01_employment-opportunities", "R", "calc_state_national.R"))
-source(here::here("01_employment-opportunities", "R", "assemble_state_national_outputs.R"))
+qmd_lines <- readLines(here::here(
+  "01_employment-opportunities", "employment_metrics_state_national.qmd"
+))
+run_qmd_chunk <- function(label) {
+  start <- which(
+    qmd_lines == paste0("```{r ", label, "}") |
+      startsWith(qmd_lines, paste0("```{r ", label, ","))
+  )
+  stopifnot(length(start) == 1)
+  end <- which(qmd_lines == "```" & seq_along(qmd_lines) > start)[1]
+  stopifnot(!is.na(end), end > start + 1)
+  eval(parse(text = qmd_lines[(start + 1):(end - 1)]), envir = .GlobalEnv)
+}
+run_qmd_chunk("state-national-calculation-functions")
+run_qmd_chunk("state-national-output-functions")
 source(here::here("functions", "testing", "evaluate_final_data.R"))
 
 n <- 120L
@@ -34,7 +47,14 @@ excluded <- acs[1:3, ]
 excluded$age[1] <- 24L
 excluded$gq[2] <- "Group quarters"
 excluded$statefip[3] <- "72"
-clean <- prepare_state_national(bind_rows(acs, excluded))
+acs_combined <- bind_rows(acs, excluded)
+for (label in c(
+  "state-national-population", "state-national-race",
+  "state-national-gender", "state-national-disability"
+)) {
+  run_qmd_chunk(label)
+}
+clean <- acs_clean
 stopifnot(nrow(clean) == n)
 
 results <- calc_state_national(clean)

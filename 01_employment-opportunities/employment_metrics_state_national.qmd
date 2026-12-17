@@ -1,45 +1,107 @@
 ---
 title: "Employment Opportunities: State and National Calculations"
+author: "R. Pitingolo"
 date: today
 format:
   html:
     toc: true
+    toc_float: true
+    embed-resources: true
     code-fold: show
 params:
   year: "2024"
   ipums_extract_date: "01-20-26"
   ipums_repwt_extract_date: "01-20-26"
   intermediate_dir: null
+  run_all: false
 ---
 
+*Program for the creation of state and national Employment Opportunities
+Upward Mobility Predictor estimates.*
+
+ACS Code: Initially written by Tina Chelidze and later updated by JP Walsh.
+
+Primary data derived from the IPUMS API. Based on processes developed by Paul Johnson and Kevin Werner in SAS.
+
+## Executive Summary
+
+**What this program does:** Calculates the share of adults ages 25-54 who are
+employed, overall and by race/ethnicity, gender, and disability.
+
+**Data and geography:** One-year ACS person records and replicate weights
+from IPUMS. State estimates cover the 50 states and the District of Columbia;
+national estimates exclude Puerto Rico. No PUMA crosswalk is required.
+
+**Output:** Eight longitudinal CSVs: overall and three subgroup files for each
+geography, covering 2014-2019 and 2021-2024. The one-year subgroup estimates
+are not directly comparable to the existing five-year county subgroup series.
+
+### User Notes
+
+*Single year:* Set `year` and both extract dates in the YAML header. A
+single-year render checks the data but does not write final CSVs.
+
+*All years:* Set `run_all` to `true` to calculate all available years, evaluate
+and export the final files, and render the detailed quality report. The workflow
+uses the extract dates listed below for each year.
+
+*Access and performance:* The IPUMS and AWS extract functions require the
+appropriate access. ACS microdata are large; allow substantial memory and time.
+The multi-year workflow processes each year in a separate render to limit
+memory use.
+
 ## Housekeeping
+
+### Load Required Packages
 
 ```{r}
 library(tidyverse)
 library(ipumsr)
 library(aws.s3)
+library(quarto)
 
 source(here::here("functions", "API", "extract_ipums_aws.R"))
 source(here::here("functions", "API", "ipums_repwt_employment_aws.R"))
-source(here::here("01_employment-opportunities", "R", "calc_state_national.R"))
+source(here::here("functions", "testing", "evaluate_final_data.R"))
 
 s3_dir <- "metric_name/data/acs"
 my_bucket <- "mobility-from-poverty-test"
-ipums_extract_date <- gsub("-", "_", params$ipums_extract_date, fixed = TRUE)
-ipums_repwt_extract_date <- gsub("-", "_", params$ipums_repwt_extract_date, fixed = TRUE)
 ```
 
-## Read and join ACS data
+### Configuration Parameters
+
+The extract dates are `01-13-25` for 2014-2019 and 2021-2023 and `01-20-26`
+for 2024. Use hyphens in the YAML parameters so Quarto preserves the dates as
+strings; the extract functions use underscores. Changing an extract date can
+trigger a new IPUMS pull. The all-years workflow sets these dates in its
+year loop; update that loop when changing an extract for the full series.
+
+## Methodology Overview
+
+The target population is household residents ages 25-54. An individual is
+employed when `empstat == 1`. Estimates use person weights and 80 replicate
+weights with the JK1 method and 95% confidence intervals.
+
+Estimates based on fewer than 30 unweighted person records are suppressed.
+Unsuppressed estimates receive quality grade 1; suppressed values and grades
+are `NA`. County PUMA allocation grades do not apply to these direct estimates.
+
+## Read ACS Data
 
 Process one year at a time using the same one-year ACS person and replicate
-weight extracts as the county overall metric. The intended years are 2014-2019
-and 2021-2024. The extract functions require the existing IPUMS and AWS access.
-Set both date parameters to `01-13-25` for the existing 2014-2019 and
-2021-2023 extracts, or `01-20-26` for the 2024 extracts. Hyphens keep
-Quarto from interpreting the dates as numbers; the extract keys use underscores.
+weight extracts as the county overall metric.
 
-```{r}
+```{r, eval = !params$run_all}
+ipums_extract_date <- gsub("-", "_", params$ipums_extract_date, fixed = TRUE)
+ipums_repwt_extract_date <- gsub("-", "_", params$ipums_repwt_extract_date, fixed = TRUE)
 acs_surveys <- list(paste0("us", params$year, "a"))
+```
+
+### Person-Level Data
+
+Read the person extract and retain the variables needed for this metric.
+
+```{r, eval = !params$run_all}
 message(
   "ACS year: ", params$year,
   "; person extract date: ", ipums_extract_date,
@@ -61,7 +123,13 @@ acs <- extract_ipums_aws(
     diffcare, diffsens, diffmob, diffphys, diffrem,
     perwt, vacancy
   )
+```
 
+### Replicate Weights
+
+Read the person replicate weights for the same year.
+
+```{r, eval = !params$run_all}
 repwts <- ipums_repwt_employment_aws(
   extract_name = paste0("employment_replicate_weights", params$year, "_1year"),
   extract_date = ipums_repwt_extract_date,
@@ -73,7 +141,15 @@ repwts <- ipums_repwt_employment_aws(
 ) %>%
   select(-unique_person_id) %>%
   mutate(weights_matched = TRUE)
+```
 
+### Merge on Replicate Weights
+
+Join on sample, household serial number, and person number. The concatenated
+person identifier is not unique in every year. Check that the keys are unique
+and that every person record has matching weights.
+
+```{r, eval = !params$run_all}
 person_key <- c("sample", "cbserial", "cbpernum")
 stopifnot(
   !anyNA(acs[person_key]),
@@ -88,17 +164,83 @@ acs_combined <- select(acs_combined, -weights_matched)
 rm(acs, repwts)
 ```
 
-## Prepare person records
+## Clean Data
 
-Match the existing metric's age, household, employment, and subgroup
-definitions. The U.S. sample excludes Puerto Rico, consistent with the county
-and place lists. Use original person and replicate weights; no geographic
-crosswalk or allocation factor is needed.
+Check the year and vacancy values, then select household residents and define
+employment status.
 
-```{r}
+```{r, eval = !params$run_all}
 stopifnot(all(acs_combined$year == as.integer(params$year)))
 stopifnot(all(acs_combined$vacancy == 0))
-acs_clean <- prepare_state_national(acs_combined)
+```
+
+```{r state-national-population, eval = !params$run_all}
+acs_clean <- acs_combined %>%
+  filter(
+    age >= 25, age <= 54,
+    gq %in% c(
+      "Households under 1970 definition",
+      "Additional households under 1990 definition",
+      "Additional households under 2000 definition"
+    ),
+    statefip != "72"
+  ) %>%
+  mutate(employed = if_else(empstat == 0, NA, empstat == 1))
+```
+
+### Create Race/Ethnicity Variable
+
+Hispanic respondents are grouped together. Non-Hispanic respondents are
+classified as White, Black, or other races and ethnicities.
+
+```{r state-national-race, eval = !params$run_all}
+acs_clean <- acs_clean %>%
+  mutate(
+    subgroup_race = case_when(
+      hispan != "Not Hispanic" ~ "Hispanic",
+      race == "White" ~ "White, Non-Hispanic",
+      race == "Black/African American" ~ "Black, Non-Hispanic",
+      !race %in% c("Black/African American", "White") ~ "Other Races and Ethnicities"
+    )
+  )
+```
+
+### Create Gender Variable
+
+Use the IPUMS sex variable to define the existing male and female groups.
+
+```{r state-national-gender, eval = !params$run_all}
+acs_clean <- acs_clean %>%
+  mutate(
+    subgroup_gender = case_when(
+      sex == "Male" ~ "Male",
+      sex == "Female" ~ "Female"
+    )
+  )
+```
+
+### Create Disability Variable
+
+Classify a person as having a disability when any of the five available
+difficulty indicators is affirmative, matching the existing subgroup metric.
+
+```{r state-national-disability, eval = !params$run_all}
+acs_clean <- acs_clean %>%
+  mutate(
+    subgroup_disability = case_when(
+      diffrem == "Has cognitive difficulty" |
+        diffphys == "Has ambulatory difficulty" |
+        diffmob == "Has independent living difficulty" |
+        diffsens == "Has vision or hearing difficulty" |
+        diffcare == "Yes" ~ "With Disability",
+      TRUE ~ "Without Disability"
+    )
+  )
+```
+
+Check the resulting population and subgroup counts.
+
+```{r, eval = !params$run_all}
 rm(acs_combined)
 gc()
 
@@ -108,9 +250,9 @@ count(acs_clean, subgroup_gender)
 count(acs_clean, subgroup_disability)
 ```
 
-## Calculate estimates
+## Create Employment Metric: Overall and Subgroups
 
-Calculate overall estimates by state and for the nation, and national estimates
+Calculate overall estimates by state and for the nation, and state and national estimates
 by race/ethnicity, gender, and disability. These are one-year estimates and
 are not directly comparable to the existing five-year subgroup series.
 Replicate-weight confidence intervals use the existing JK1 survey settings.
@@ -120,10 +262,159 @@ memory use.
 Cells with fewer than 30 unweighted person records are suppressed, matching
 the existing sample-size threshold without PUMA allocation.
 
-```{r}
+```{r state-national-calculation-functions}
+calc_state_national <- function(acs) {
+  repweight_names <- paste0("repwtp", 1:80)
+  stopifnot(
+    nrow(acs) > 0,
+    all(repweight_names %in% names(acs)),
+    dplyr::n_distinct(acs$year) == 1,
+    !anyNA(acs[c("year", "statefip", "employed", "perwt", repweight_names)])
+  )
+
+  subgroup_columns <- c(
+    "race-ethnicity" = "subgroup_race",
+    "gender" = "subgroup_gender",
+    "disability" = "subgroup_disability"
+  )
+  for (type in names(subgroup_columns)) {
+    column <- subgroup_columns[[type]]
+    missing_count <- sum(is.na(acs[[column]]))
+    if (missing_count > 0) {
+      warning(type, ": excluding ", missing_count, " records with missing subgroup values")
+    }
+  }
+
+  groups <- c(
+    list(state = as.character(acs$statefip), national = rep("All", nrow(acs))),
+    lapply(acs[unname(subgroup_columns)], as.character),
+    lapply(acs[unname(subgroup_columns)], function(subgroup) {
+      paste(acs$statefip, subgroup, sep = "\r")
+    })
+  )
+  names(groups) <- c(
+    "state", "national", names(subgroup_columns),
+    paste0("state_", names(subgroup_columns))
+  )
+  levels <- lapply(groups, function(x) sort(unique(x[!is.na(x)])))
+  group_ids <- Map(match, groups, levels)
+  totals <- lapply(levels, function(x) matrix(0, nrow = length(x), ncol = 81))
+  employed_totals <- lapply(totals, function(x) x)
+  counts <- lapply(levels, function(x) integer(length(x)))
+
+  # Compact QR updates preserve the rank used by survey::degf() without
+  # constructing a full person-by-replicate survey design in memory.
+  qr_rows <- NULL
+  chunk_size <- 10000L
+  for (start in seq.int(1L, nrow(acs), by = chunk_size)) {
+    rows <- start:min(start + chunk_size - 1L, nrow(acs))
+    replicate_weights <- as.matrix(acs[rows, repweight_names])
+    qr_input <- rbind(qr_rows, replicate_weights)
+    qr_update <- qr(qr_input, LAPACK = TRUE)
+    qr_rows <- qr.R(qr_update)[, order(qr_update$pivot), drop = FALSE]
+    weights <- cbind(acs$perwt[rows], replicate_weights)
+    employed <- acs$employed[rows]
+
+    for (name in names(groups)) {
+      ids <- group_ids[[name]][rows]
+      included <- !is.na(ids)
+      sums <- rowsum(weights[included, , drop = FALSE], ids[included])
+      indexes <- as.integer(rownames(sums))
+      totals[[name]][indexes, ] <- totals[[name]][indexes, , drop = FALSE] + sums
+      counts[[name]] <- counts[[name]] + tabulate(ids[included], nbins = length(levels[[name]]))
+      employed_rows <- included & employed
+      if (any(employed_rows)) {
+        sums <- rowsum(weights[employed_rows, , drop = FALSE], ids[employed_rows])
+        indexes <- as.integer(rownames(sums))
+        employed_totals[[name]][indexes, ] <-
+          employed_totals[[name]][indexes, , drop = FALSE] + sums
+      }
+    }
+  }
+
+  df <- qr(qr_rows, tol = 1e-5)$rank - 1
+  stopifnot(df > 0)
+  calculate <- function(name) {
+    denominator <- totals[[name]]
+    numerator <- employed_totals[[name]]
+    eligible <- counts[[name]] >= 30
+    stopifnot(all(denominator[eligible, , drop = FALSE] > 0))
+    estimates <- rep(NA_real_, nrow(denominator))
+    lower <- upper <- estimates
+    if (any(eligible)) {
+      estimates[eligible] <- numerator[eligible, 1] / denominator[eligible, 1]
+      replicate_estimates <- numerator[eligible, -1, drop = FALSE] /
+        denominator[eligible, -1, drop = FALSE]
+      variance <- (4 / 80) * rowSums((replicate_estimates - estimates[eligible])^2)
+      margin <- qt(0.975, df = df) * sqrt(variance)
+      lower[eligible] <- pmax(estimates[eligible] - margin, 0)
+      upper[eligible] <- pmin(estimates[eligible] + margin, 1)
+    }
+    tibble(
+      year = acs$year[1],
+      group = levels[[name]],
+      share_employed = estimates,
+      sample_count = counts[[name]],
+      weighted_employed = numerator[, 1],
+      weighted_population = denominator[, 1],
+      share_employed_lb = lower,
+      share_employed_ub = upper
+    )
+  }
+
+  state <- calculate("state") %>% rename(statefip = group)
+  national <- calculate("national") %>% select(-group)
+  national_subgroups <- purrr::map_dfr(names(subgroup_columns), function(type) {
+    calculate(type) %>%
+      rename(subgroup = group) %>%
+      mutate(subgroup_type = type, .before = subgroup)
+  })
+
+  states <- sort(unique(as.character(acs$statefip)))
+  subgroup_levels <- list(
+    `race-ethnicity` = c(
+      "Black, Non-Hispanic", "Hispanic", "Other Races and Ethnicities",
+      "White, Non-Hispanic"
+    ),
+    gender = c("Female", "Male"),
+    disability = c("With Disability", "Without Disability")
+  )
+  state_subgroups <- purrr::imap_dfr(subgroup_columns, function(column, type) {
+    name <- paste0("state_", type)
+    calculate(name) %>%
+      tidyr::separate(
+        group,
+        into = c("statefip", "subgroup"),
+        sep = "\r",
+        remove = TRUE
+      ) %>%
+      mutate(subgroup_type = type, .before = subgroup) %>%
+      right_join(
+        tidyr::expand_grid(
+          year = acs$year[1],
+          statefip = states,
+          subgroup_type = type,
+          subgroup = subgroup_levels[[type]]
+        ),
+        by = c("year", "statefip", "subgroup_type", "subgroup")
+      ) %>%
+      mutate(sample_count = tidyr::replace_na(sample_count, 0L))
+  })
+
+  list(
+    state = state,
+    national = national,
+    state_subgroups = state_subgroups,
+    national_subgroups = national_subgroups
+  )
+}
+```
+
+```{r, eval = !params$run_all}
 results <- calc_state_national(acs_clean)
 results$state
 results$national
+results$state_subgroups
 results$national_subgroups
 ```
 
@@ -131,7 +422,7 @@ Check the coverage and independently recalculate the weighted overall means.
 The one-year U.S. sample should contain the 50 states and the District of
 Columbia. All eight expected national subgroup categories should be present.
 
-```{r}
+```{r, eval = !params$run_all}
 expected_subgroups <- tibble(
   subgroup_type = c(rep("race-ethnicity", 4), rep("gender", 2), rep("disability", 2)),
   subgroup = c(
@@ -193,22 +484,21 @@ stopifnot(
 
 ## Save annual calculations
 
-The longitudinal runner supplies a temporary directory for validated annual
-results. A standalone render does not write data. The runner grades and
-evaluates all final CSVs before writing them and generates a quality-check report.
-Run the following from the project root to regenerate them:
+A single-year render checks the specified year without writing final CSVs. The
+full longitudinal workflow renders this QMD separately for each year to limit
+memory use, then assembles, grades, evaluates, and writes the eight state and
+national overall and subgroup files. Each subgroup file includes an overall
+row for its geography and year. Set `run_all` to `true` to run the full workflow:
 
-```{r}
-#| eval: false
-source(here::here("01_employment-opportunities", "R", "run_state_national_years.R"))
+```{r, eval = FALSE}
+quarto::quarto_render(
+  here::here("01_employment-opportunities", "employment_metrics_state_national.qmd"),
+  execute_dir = here::here(),
+  execute_params = list(run_all = TRUE)
+)
 ```
 
-The runner writes state overall, national overall, and three national subgroup
-CSVs to `data/final`. Each subgroup file includes its national overall row for
-each year. Its quality report documents estimate distributions, row counts,
-missingness, bounds, grades, and state/county comparisons.
-
-```{r}
+```{r, eval = !params$run_all}
 if (!is.null(params$intermediate_dir)) {
   stopifnot(dir.exists(params$intermediate_dir))
   saveRDS(
@@ -217,3 +507,341 @@ if (!is.null(params$intermediate_dir)) {
   )
 }
 ```
+
+## Assemble Longitudinal Data and Add Quality Flags
+
+Combine annual estimates, add the overall row to each subgroup file, and assign
+quality grades. A grade of 1 identifies an unsuppressed estimate; suppressed
+estimates and their grades remain `NA`.
+
+```{r state-national-output-functions}
+assemble_state_national_outputs <- function(annual_results) {
+  state <- purrr::map_dfr(annual_results, "state") %>%
+    rename(state = statefip) %>%
+    select(year, state, share_employed, share_employed_lb, share_employed_ub, sample_count) %>%
+    arrange(year, state)
+  national <- purrr::map_dfr(annual_results, "national") %>%
+    select(year, share_employed, share_employed_lb, share_employed_ub, sample_count) %>%
+    arrange(year)
+  state_subgroups <- purrr::map_dfr(annual_results, "state_subgroups") %>%
+    rename(state = statefip) %>%
+    select(year, state, subgroup_type, subgroup, share_employed,
+           share_employed_lb, share_employed_ub, sample_count) %>%
+    arrange(year, state, subgroup_type, subgroup)
+  national_subgroups <- purrr::map_dfr(annual_results, "national_subgroups")
+  state_all_subgroups <- state %>%
+    mutate(subgroup_type = "all", subgroup = "All")
+  national_all_subgroups <- national %>%
+    mutate(subgroup_type = "all", subgroup = "All")
+
+  subgroup_output <- function(type, overall, subgroups, state_level = FALSE) {
+    output <- bind_rows(overall, filter(subgroups, subgroup_type == type))
+    if (state_level) {
+      output <- output %>%
+        select(year, state, subgroup_type, subgroup, share_employed,
+               share_employed_lb, share_employed_ub, sample_count) %>%
+        arrange(year, state, subgroup_type, subgroup)
+    } else {
+      output <- output %>%
+        select(year, subgroup_type, subgroup, share_employed,
+               share_employed_lb, share_employed_ub, sample_count) %>%
+        arrange(year, subgroup_type, subgroup)
+    }
+    output
+  }
+
+  list(
+    state_all = state,
+    national_all = national,
+    `state_race-ethnicity` = subgroup_output(
+      "race-ethnicity", state_all_subgroups, state_subgroups, state_level = TRUE
+    ),
+    state_gender = subgroup_output(
+      "gender", state_all_subgroups, state_subgroups, state_level = TRUE
+    ),
+    state_disability = subgroup_output(
+      "disability", state_all_subgroups, state_subgroups, state_level = TRUE
+    ),
+    `national_race-ethnicity` = subgroup_output(
+      "race-ethnicity", national_all_subgroups, national_subgroups
+    ),
+    national_gender = subgroup_output(
+      "gender", national_all_subgroups, national_subgroups
+    ),
+    national_disability = subgroup_output(
+      "disability", national_all_subgroups, national_subgroups
+    )
+  )
+}
+
+finalize_state_national_outputs <- function(outputs) {
+  add_quality <- function(data) {
+    data %>%
+      mutate(
+        share_employed_quality = if_else(
+          is.na(share_employed), NA_integer_, 1L
+        )
+      ) %>%
+      select(-any_of(c("sample_count", "weighted_employed", "weighted_population")))
+  }
+
+  outputs <- purrr::map(outputs, add_quality)
+  outputs$state_all <- outputs$state_all %>%
+    select(year, state, share_employed, share_employed_lb,
+           share_employed_ub, share_employed_quality)
+  outputs$national_all <- outputs$national_all %>%
+    select(year, share_employed, share_employed_lb,
+           share_employed_ub, share_employed_quality)
+  outputs$`state_race-ethnicity` <- outputs$`state_race-ethnicity` %>%
+    select(all_of(c("year", "state", "subgroup_type", "subgroup", "share_employed",
+                    "share_employed_lb", "share_employed_ub", "share_employed_quality")))
+  outputs$state_gender <- outputs$state_gender %>%
+    select(all_of(c("year", "state", "subgroup_type", "subgroup", "share_employed",
+                    "share_employed_lb", "share_employed_ub", "share_employed_quality")))
+  outputs$state_disability <- outputs$state_disability %>%
+    select(all_of(c("year", "state", "subgroup_type", "subgroup", "share_employed",
+                    "share_employed_lb", "share_employed_ub", "share_employed_quality")))
+  outputs$`national_race-ethnicity` <- outputs$`national_race-ethnicity` %>%
+    select(year, subgroup_type, subgroup, share_employed,
+           share_employed_lb, share_employed_ub, share_employed_quality)
+  outputs$national_gender <- outputs$national_gender %>%
+    select(year, subgroup_type, subgroup, share_employed,
+           share_employed_lb, share_employed_ub, share_employed_quality)
+  outputs$national_disability <- outputs$national_disability %>%
+    select(year, subgroup_type, subgroup, share_employed,
+           share_employed_lb, share_employed_ub, share_employed_quality)
+  outputs
+}
+```
+
+## Final Test and Export
+
+The full workflow renders each year separately, checks expected row counts,
+and runs `evaluate_final_data()` on all eight outputs before writing the CSVs.
+It also renders the detailed quality report.
+
+```{r state-national-longitudinal-workflow}
+run_state_national_years <- function() {
+  years <- c(2014:2019, 2021:2024)
+  output_dir <- here::here("01_employment-opportunities", "data", "intermediate")
+  stopifnot(dir.exists(output_dir))
+
+  work_dir <- tempfile("employment_state_national_")
+  dir.create(work_dir)
+  on.exit(unlink(work_dir, recursive = TRUE), add = TRUE)
+
+  report <- file.path(work_dir, "employment_metrics_state_national.qmd")
+  stopifnot(file.copy(
+    here::here("01_employment-opportunities", "employment_metrics_state_national.qmd"),
+    report
+  ))
+
+  for (year in years) {
+    extract_date <- if (year == 2024) "01-20-26" else "01-13-25"
+    message("Calculating ", year)
+    quarto::quarto_render(
+      input = report,
+      execute_dir = here::here(),
+      execute_params = list(
+        year = as.character(year),
+        ipums_extract_date = extract_date,
+        ipums_repwt_extract_date = extract_date,
+        intermediate_dir = work_dir,
+        run_all = FALSE
+      )
+    )
+  }
+
+  annual_paths <- file.path(work_dir, paste0("employment_", years, ".rds"))
+  stopifnot(all(file.exists(annual_paths)))
+  annual_results <- map(annual_paths, readRDS)
+  outputs <- assemble_state_national_outputs(annual_results)
+
+  stopifnot(
+    nrow(outputs$state_all) == 51 * length(years),
+    nrow(outputs$national_all) == length(years),
+    nrow(outputs$`state_race-ethnicity`) == 5 * 51 * length(years),
+    nrow(outputs$state_gender) == 3 * 51 * length(years),
+    nrow(outputs$state_disability) == 3 * 51 * length(years),
+    nrow(outputs$`national_race-ethnicity`) == 5 * length(years),
+    nrow(outputs$national_gender) == 3 * length(years),
+    nrow(outputs$national_disability) == 3 * length(years),
+    all(map_lgl(outputs, ~setequal(.x$year, years)))
+  )
+
+  final_outputs <- finalize_state_national_outputs(outputs)
+  forms <- c(
+    state_all = "evaluation_form_employment_state_overall.csv",
+    `state_race-ethnicity` = "evaluation_form_employment_state_race_eth.csv",
+    state_gender = "evaluation_form_employment_state_gender.csv",
+    state_disability = "evaluation_form_employment_state_disability.csv",
+    national_all = "evaluation_form_employment_national_overall.csv",
+    `national_race-ethnicity` = "evaluation_form_employment_national_race_eth.csv",
+    national_gender = "evaluation_form_employment_national_gender.csv",
+    national_disability = "evaluation_form_employment_national_disability.csv"
+  )
+  geographies <- c(
+    state_all = "state",
+    `state_race-ethnicity` = "state",
+    state_gender = "state",
+    state_disability = "state",
+    national_all = "national",
+    `national_race-ethnicity` = "national",
+    national_gender = "national",
+    national_disability = "national"
+  )
+  subgroup_flags <- c(
+    state_all = FALSE,
+    `state_race-ethnicity` = TRUE,
+    state_gender = TRUE,
+    state_disability = TRUE,
+    national_all = FALSE,
+    `national_race-ethnicity` = TRUE,
+    national_gender = TRUE,
+    national_disability = TRUE
+  )
+
+  for (name in names(final_outputs)) {
+    evaluate_final_data(
+      data = final_outputs[[name]],
+      exp_form_path = here::here("99a_final-evaluation", forms[[name]]),
+      geography = geographies[[name]],
+      subgroups = subgroup_flags[[name]],
+      confidence_intervals = TRUE
+    )
+  }
+
+  final_dir <- here::here("01_employment-opportunities", "data", "final")
+  for (name in names(final_outputs)) {
+    path <- file.path(
+      final_dir,
+      paste0("metrics_employment_", name, "_longitudinal.csv")
+    )
+    write_csv(final_outputs[[name]], path)
+    message("Wrote ", path)
+  }
+
+  report_path <- here::here(
+    "01_employment-opportunities",
+    "employment_state_national_quality_checks.html"
+  )
+  report_source <- file.path(work_dir, "employment_state_national_quality_checks.qmd")
+  stopifnot(file.copy(
+    here::here(
+      "01_employment-opportunities",
+      "employment_state_national_quality_checks.qmd"
+    ),
+    report_source
+  ))
+  quarto::quarto_render(input = report_source, execute_dir = here::here())
+  report_html <- file.path(work_dir, "employment_state_national_quality_checks.html")
+  stopifnot(
+    file.exists(report_html),
+    file.copy(report_html, report_path, overwrite = TRUE)
+  )
+
+  provisional_paths <- file.path(
+    output_dir,
+    paste0("metrics_employment_", names(outputs), "_1year_provisional_longitudinal.csv")
+  )
+  unlink(provisional_paths[file.exists(provisional_paths)])
+  final_outputs
+}
+
+if (isTRUE(params$run_all)) {
+  final_outputs <- run_state_national_years()
+}
+```
+
+## Validation
+
+The following summaries and figures are shown when `run_all` is `true`.
+The detailed quality report also checks subgroup coverage, confidence bounds,
+quality grades, and state/county comparisons.
+
+### Counts, Missing Values, and Quality
+
+Tabulate the number of records and suppressed estimates by file and year.
+
+```{r, eval = params$run_all}
+all_metrics <- bind_rows(final_outputs, .id = "file")
+
+all_metrics %>%
+  group_by(file, year) %>%
+  summarise(
+    rows = n(),
+    suppressed = sum(is.na(share_employed)),
+    minimum = if (all(is.na(share_employed))) NA_real_ else min(share_employed, na.rm = TRUE),
+    maximum = if (all(is.na(share_employed))) NA_real_ else max(share_employed, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r, eval = params$run_all}
+all_metrics %>%
+  count(file, year, share_employed_quality)
+```
+
+### State and National Distributions
+
+Compare the distribution of state estimates across years.
+
+```{r, eval = params$run_all}
+final_outputs$state_all %>%
+  ggplot(aes(x = factor(year), y = share_employed)) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  theme_minimal() +
+  labs(
+    title = "State employment estimates by year",
+    x = "ACS year",
+    y = "Share employed, ages 25-54"
+  )
+```
+
+Show national estimates and their confidence intervals over time.
+
+```{r, eval = params$run_all}
+final_outputs$national_all %>%
+  ggplot(aes(x = year, y = share_employed)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = share_employed_lb, ymax = share_employed_ub), width = 0.15) +
+  scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
+  theme_minimal() +
+  labs(
+    title = "National employment estimates",
+    x = "ACS year",
+    y = "Share employed, ages 25-54"
+  )
+```
+
+Compare the national subgroup series.
+
+```{r, eval = params$run_all}
+bind_rows(
+  final_outputs$`national_race-ethnicity` %>% mutate(file_group = "race-ethnicity"),
+  final_outputs$national_gender %>% mutate(file_group = "gender"),
+  final_outputs$national_disability %>% mutate(file_group = "disability")
+) %>%
+  filter(subgroup_type != "all") %>%
+  ggplot(aes(x = year, y = share_employed, color = subgroup)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(vars(file_group), scales = "free_y") +
+  scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
+  theme_minimal() +
+  labs(
+    title = "National employment estimates by subgroup",
+    x = "ACS year",
+    y = "Share employed, ages 25-54",
+    color = "Subgroup"
+  )
+```
+
+## Expected Outputs
+
+The final data folder contains one CSV for each combination of geography
+(`state` or `national`) and group (`all`, `race-ethnicity`, `gender`, or
+`disability`), named `metrics_employment_<geography>_<group>_longitudinal.csv`.
+Each subgroup file includes an overall row for the corresponding geography
+and year. The full workflow also writes `employment_state_national_quality_checks.html`.
