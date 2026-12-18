@@ -24,8 +24,10 @@ params:
 	  Produces city level data
 10/15/2025 
 		Produces data for 2014-2022 (School Years 2014-15 through 2022-23)
+12/18/2026 
+    Reproduces the results for existing years with MEPS 2.0
 
-## Housekeeping
+ Housekeeping
 
 Read in packages for use. Set the global year to the latest education data.
 
@@ -52,12 +54,13 @@ Source the function `evaluate_final_data.R`.
 source(here::here("functions", "testing", "evaluate_final_data.R"))
 ```
 
-## Import and save raw data
+ Import and save raw data
 
 Read in the City crosswalk file 
 
 ```{r}
-place <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv"))
+place <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) %>% 
+   filter(year <= year_ed)
 ```
 
 Clean city names 
@@ -82,7 +85,7 @@ place_clean <- place %>%
 
 Now read in the necessary CCD district data
 
-### School level enrollment
+ School level enrollment
 
 Download the CCD school level enrollment by race/ethnicity from Urban's Education Data Portal
 Filter grade for 99 - 99 is the total enrollment in the school, regardless of grade.
@@ -99,7 +102,8 @@ if (!file.exists(input_files)) {
                                        subtopic = 'race',
                                        filters = list(year = 2014:year_ed,
                                                       grade = 99),
-                                       add_labels = TRUE) %>% 
+                                       add_labels = TRUE,
+                                       csv = TRUE) %>% 
     select(sex, enrollment, year, ncessch, ncessch_num, leaid, fips, race) 
   
   write_rds(education_data, input_files)
@@ -131,7 +135,7 @@ ed_data_wide <- education_data %>%
 
 ```
 
-### CCD district data
+ CCD district data
 
 Download district data from CCD, includes total enrollment, city location and county codes
 
@@ -144,7 +148,8 @@ if (!file.exists(input_files)) {
                          source = 'ccd', 
                          topic = 'directory',
                          filters = list(year = 2014:year_ed),
-                         add_labels = FALSE)  %>% 
+                         add_labels = FALSE,
+                         csv = TRUE)  %>% 
     select(enrollment, year, ncessch, city_location, county_code)
   write_rds(ccd_directory, input_files)
 }  else {
@@ -153,29 +158,23 @@ if (!file.exists(input_files)) {
 }
 ```
 
-### Meps data
+ Meps data
 
-Read in the latest MEPS data (using temporary internal Urban data while the Ed Portal is being updated)
+Read in the latest MEPS data from the ed portal.
 
 ```{r}
-meps <- read_dta(here::here("08_school-economic-diversity/data/raw/", "Abrv Set of Portal Variables.dta")) %>% 
+input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
+
+ if(!file.exists(input_files)) {
+   meps <- get_education_data(level = 'schools',
+                          source = 'meps',
+                          filters = list(year = 2014:year_meps),
+                          csv = TRUE) %>%
   select(year, ncessch, meps_poverty_pct)
-```
-
-For future users - download when latest MEPs is available on the ed portal (remove comments from the line of code below)
-
-```{r}
-#input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
-
-# if(!file.exists(input_files)) {
-#   meps <- get_education_data(level = 'schools', 
-#                          source = 'meps', 
-#                          filters = list(year = 2014:year_meps)) %>% 
-#  select(year, ncessch, meps_poverty_pct)
-#   write_rds(meps, input_files)
-# }  else {
-#     meps <- read_rds(input_files) 
-# }
+   write_rds(meps, input_files)
+ }  else {
+     meps <- read_rds(input_files)
+ }
 
 ```
 
@@ -211,7 +210,7 @@ ccd_merged <- ccd_directory %>%
 
 ```
 
-Check merge value 
+### Check merge value 
 
 Directory and ed data merge is high: between 93 and 97 percent 
 
@@ -251,7 +250,7 @@ ccd_merged <- ccd_merged %>%
   filter(!is.na(enrollment), enrollment != 0)
 ```
 
-## Clean merged data
+### Clean merged data
 
 *Using MEPS - edit MEPS share and binary if the share is greater than or equal to 20%
 
@@ -342,7 +341,7 @@ meps_city <- ccd_city %>%
          share_meps20_hispanic = ifelse(enrollment_hisp == 0, NA_integer_, share_meps20_hispanic))
 ```
 
-## Merge onto place file
+### Merge onto place file
 
 Join MEPs data onto the overall palce file
 ```{r}
@@ -351,7 +350,7 @@ meps_city_geo <- place_clean %>%
 
 ```
 
-## Add quality flags 
+### Add quality flags 
 
 Add quality flag
 ```{r}
@@ -379,7 +378,6 @@ Sort by year, state and place
 meps_city_clean <- meps_city_clean %>% 
   arrange(year, state, place)
 ```
-
 
 ## Run quality checks and write out 
 
