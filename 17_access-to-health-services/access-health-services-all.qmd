@@ -175,37 +175,43 @@ ahrf25 <- haven::read_sas(
 
 
 ## 3. Clean, join, and reshape data
-This section limits the two AHRF files from above to our variables of interest and renames them. It then joins the two files and removes observations for US territories. There are variables for the number of primary care physicians and population for each year, so it then reshapes the data to be long by year after joining the two files.
+This section limits the AHRF files from above to our variables of interest and renames them. It then joins the files and removes observations for US territories. There are variables for the number of primary care physicians and population for each year, so it then reshapes the data to be long by year after joining the files.
 
 Select only the relevant variables from each AHRF file. Note that naming conventions in the 2023-2024 and 2022-2023 file differ from those in the 2021-2022 file. You can search the contents of the 2022-2023 file via `AHRF_CSV_2022-2023.zip\AHRF_CSV_2022-2023\DOC\AHRF 2022-2023 Technical Documentation.xlsx` and you can search the contents of the 2021-2022 file via `AHRF 2021-2022_User_Tech.zip\AHRF_USER_TECH_2021-2022\AHRF 2021-2022 Technical Documentation.xlsx`. You will need to re-download the zip files from above to access these documents.
 ```{r clean-ahrf}
-# Select and rename relevant variables from the 2022-2023 file
-## Note that both files have (identical) information for 2020. We keep the 2020 information from the historic file for ease of future updates.
+#' Keep primary care physicians and population for one year of a newer AHRF file
+#'
+#' @description
+#' From the 2022-2023 release on, AHRF names its variables the same way in every
+#' file and only changes the 2-digit year at the end (e.g.
+#' `phys_nf_prim_care_pc_exc_rsdt_23`). Each release also has two years of data,
+#' but we take only one year from each file (see section 2), so one function
+#' handles all the newer files. The 2021-2022 file uses different variable names
+#' (`f1467520`, etc.) and is cleaned on its own below.
+#'
+#' @param ahrf A data frame read from an AHRF release from 2022-2023 or later.
+#' @param yy Character. The 2-digit year to keep, e.g. "23" for 2023.
+#'
+#' @return A data frame with `state`, `county`, `pc_physicians_{yy}`, and `pop_{yy}`.
+#'   The year stays in the column names so the files can be joined side by side
+#'   and reshaped to long in one step later.
+select_ahrf_year <- function(ahrf, yy) {
+  ahrf |>
+    select(
+      state = fips_st,
+      county = fips_cnty,
+      pc_physicians = all_of(paste0("phys_nf_prim_care_pc_exc_rsdt_", yy)),
+      pop = all_of(paste0("popn_est_", yy))
+    ) |>
+    rename_with(\(x) paste0(x, "_", yy), .cols = c(pc_physicians, pop))
+}
 
-# The 2024-2025 file also has 2022, identical to the 2023-2024 file, so we only keep 2023
-ahrf25 <- ahrf25 |>
-  select(
-    state = fips_st,
-    county = fips_cnty,
-    pc_physicians_23 = phys_nf_prim_care_pc_exc_rsdt_23,
-    pop_23 = popn_est_23
-  )
-
-ahrf24 <- ahrf24 |>
-  select(
-    state = fips_st,
-    county = fips_cnty,
-    pc_physicians_22 = phys_nf_prim_care_pc_exc_rsdt_22,
-    pop_22 = popn_est_22
-  )
-
-ahrf23 <- ahrf23 |>
-  select(
-    state = fips_st,
-    county = fips_cnty,
-    pc_physicians_21 = phys_nf_prim_care_pc_exc_rsdt_21,
-    pop_21 = popn_est_21,
-  )
+# Each newer release overlaps the one before it by one year, with identical
+# values, so we keep only the most recent year from each file. To add a new
+# year, read the new release in section 2 and add a line here.
+ahrf25 <- select_ahrf_year(ahrf25, yy = "23")
+ahrf24 <- select_ahrf_year(ahrf24, yy = "22")
+ahrf23 <- select_ahrf_year(ahrf23, yy = "21")
 
 # Select and rename relevant variables from the 2021-2022 file
 ## Note that both files have (identical) information for 2020. We keep the 2020 information from the historic file for ease of future updates.
