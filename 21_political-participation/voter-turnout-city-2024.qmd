@@ -36,6 +36,8 @@ library(tigris)
 library(areal)
 library(here)
 
+source(here::here("functions", "testing", "evaluate_final_data.R"))
+
 set_urbn_defaults(style = "print")
 
 ```
@@ -92,7 +94,7 @@ precincts <- st_read(
   quiet = TRUE
 )
 
-# The NYTimes repo does not state the EPSG code. This is a reaonable guess.
+# The NYTimes repo does not state the EPSG code. This is a reasonable guess.
 st_crs(precincts) <- 4326
 
 # transform to the place EPSG and drop variables
@@ -110,7 +112,7 @@ precincts <- precincts |>
 
 The total number of votes in the precinct data is about one million fewer than the national total from MIT Election Data and Science Lab and Wikipedia (see voter-turnout-2024.html).
 
-Most of this comes from the exclusion of Alaska and the counties without usable precinct results. We compare the data by state below. todo(aaron): review
+Alaska and the counties without usable precinct results are not included. See [Compare with MIT](#compare-with-mit) for the comparison by state.
 
 ```{r}
 #| label: compare-votes
@@ -232,11 +234,16 @@ read_places <- function(fips) {
 places <- map_df(state_fips, read_places)
 
 # Read in our 486 places for 2024 and join shapefiles
-my_places <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) |>
+my_places <- read_csv(
+  here::here("geographic-crosswalks", "data", "place-populations.csv"),
+  col_types = cols(state = "c", place = "c")
+) |>
   filter(year == 2024) |>
   mutate(GEOID = str_c(state, place)) |>
   left_join(y = places, by = "GEOID") |>
   st_as_sf()
+
+stopifnot(nrow(my_places) == 486, !any(st_is_empty(my_places)))
 
 ```
 
@@ -248,6 +255,8 @@ We use areal interpolation to estimate the number of votes in each place. We man
 
 ```{r}
 #| label: interpolation
+
+stopifnot(!anyNA(precincts$total_votes), !anyNA(precincts$official_boundary))
 
 # cut the precincts by place boundaries
 int <- aw_intersect(
@@ -415,6 +424,8 @@ mit <- read_csv(mit_data) |>
   mutate(county_fips = str_pad(county_fips, width = 5, side = "left", pad = "0")) |>
   rename(votes = totalvotes)
 
+stopifnot(!anyDuplicated(mit$county_fips))
+
 # pull crosswalk to make join possible
 place_to_county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) |>
   filter(year == 2024) |>
@@ -461,10 +472,11 @@ cvap_data <- here::here("21_political-participation",
                         "data",
                         "CVAP_2020-2024_ACS_csv_files")
 
-if (!file.exists(cvap_data)) {
+if (!dir.exists(cvap_data)) {
 
   download.file(url = "https://www2.census.gov/programs-surveys/decennial/rdo/datasets/2024/2024-cvap/CVAP_2020-2024_ACS_csv_files.zip",
-                destfile = cvap_zip)
+                destfile = cvap_zip,
+                mode = "wb")
 
   unzip(zipfile = cvap_zip,
         exdir = cvap_data)
@@ -488,7 +500,7 @@ cvap <- read_csv(here::here("21_political-participation",
                             "Place.csv"))
 
 cvap <- cvap |>
-  tidylog::filter(lntitle == "Total") |>
+  filter(lntitle == "Total") |>
   select(-lntitle, -lnnumber)
 
 cvap <- cvap |>
@@ -497,7 +509,7 @@ cvap <- cvap |>
          GEOID = str_c(state, place))
 
 cvap <- cvap |>
-  tidylog::filter(state != "72") |> #Drop Puerto Rico
+  filter(state != "72") |> # Drop Puerto Rico
   select(state, 
          place, 
          GEOID,
@@ -737,7 +749,8 @@ all_places <- read_csv(here::here("geographic-crosswalks", "data", "place-popula
 city_2024 <- all_places |>
   left_join(joined_data, by = c("state", "place")) |>
   mutate(year = 2024) |>
-  select(year, state, place, share_election_turnout, share_election_turnout_quality)
+  select(year, state, place, share_election_turnout, share_election_turnout_quality) |>
+  arrange(year, state, place)
 
 stopifnot(nrow(city_2024) == 486)
 
@@ -746,17 +759,41 @@ city_2024 |>
 
 final_folder <- here::here("21_political-participation", "data", "final")
 
-write_csv(city_2024, here::here(final_folder, "voter-turnout-city-2024.csv"))
+write_csv(city_2024, here::here(final_folder, "voter-turnout-city-2024.csv"), na = "")
 
-# combined file for the database build
-bind_rows(
-  read_csv(here::here(final_folder, "voter-turnout-city-2016-2020.csv"),
+```
+
+We combine the 2016, 2020, and 2024 files and evaluate the combined data using the `evaluate_final_data()` function per UMF [guidelines](https://github.com/UI-Research/mobility-from-poverty/wiki/8_Final-Data-Expectations-Form%E2%80%AF).
+
+```{r}
+#| label: evaluate-final-data
+
+city_2016_2024 <- bind_rows(
+  read_csv(here::here(final_folder, "voter-turnout-city-2016.csv"),
+           col_types = cols(state = "c", place = "c")),
+  read_csv(here::here(final_folder, "voter-turnout-city-2020.csv"),
            col_types = cols(state = "c", place = "c")),
   city_2024
 ) |>
-  arrange(year) |>
-  write_csv(here::here(final_folder, "voter-turnout-city-2016-2024.csv"))
-  
+  arrange(year, state, place)
+
+evaluate_final_data(
+  exp_form_path = here::here("99a_final-evaluation", "evaluation_form_election_turnout_overall_place.csv"),
+  data = city_2016_2024,
+  geography = "place",
+  subgroups = FALSE,
+  confidence_intervals = FALSE
+)
+
+```
+
+We save the combined file for the database build.
+
+```{r}
+#| label: save-combined-data
+
+write_csv(city_2016_2024, here::here(final_folder, "voter-turnout-city-2016-2024.csv"), na = "")
+
 ```
 
 ## Benchmark Against 2020
