@@ -24,6 +24,8 @@ params:
 	  Produces city level data
 10/15/2025 
 		Produces data for 2014-2022 (School Years 2014-15 through 2022-23)
+12/18/2026 
+    Reproduces the results for existing years with MEPS 2.0
 
 ## Housekeeping
 
@@ -57,7 +59,8 @@ source(here::here("functions", "testing", "evaluate_final_data.R"))
 Read in the county crosswalk file 
 
 ```{r}
-county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv"))
+county <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) %>% 
+  filter(year <= year_ed)
 ```
 
 Now read in the necessary CCD district data
@@ -80,7 +83,8 @@ if (!file.exists(input_files)) {
                                        subtopic = 'race',
                                        filters = list(year = 2014:year_ed,
                                                       grade = 99),
-                                       add_labels = TRUE) %>% 
+                                       add_labels = TRUE,
+                                       csv = TRUE) %>% 
     select(sex, enrollment, year, ncessch, ncessch_num, leaid, fips, race) 
   
   write_rds(education_data, input_files)
@@ -126,7 +130,8 @@ if (!file.exists(input_files)) {
                          source = 'ccd', 
                          topic = 'directory',
                          filters = list(year = 2014:year_ed),
-                         add_labels = FALSE) %>% 
+                         add_labels = FALSE,
+                         csv = TRUE) %>% 
     select(enrollment, year, ncessch, county_code)
   write_rds(ccd_directory, input_files)
 }  else {
@@ -137,28 +142,21 @@ if (!file.exists(input_files)) {
 
 ### Meps data
 
-Read in the latest MEPS data (using temporary internal Urban data while the Ed Portal is being updated)
+Download the latest MEPs from  the ed portal for all years going back to 2014.
 
 ```{r}
-meps <- read_dta(here::here("08_school-economic-diversity/data/raw/", "Abrv Set of Portal Variables.dta")) %>% 
+input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
+
+ if(!file.exists(input_files)) {
+   meps <- get_education_data(level = 'schools', 
+                          source = 'meps', 
+                          filters = list(year = 2014:year_meps),
+                          csv = TRUE) %>% 
   select(year, ncessch, meps_poverty_pct)
-```
-
-
-For future users - download when latest MEPs is available on the ed portal (remove comments from the line of code below)
-
-```{r}
-#input_files <- here::here("08_school-economic-diversity/data/raw/", paste0("ccd_meps_2014-", year_meps, ".rds"))
-
-# if(!file.exists(input_files)) {
-#   meps <- get_education_data(level = 'schools', 
-#                          source = 'meps', 
-#                          filters = list(year = 2014:year_meps)) %>% 
-#  select(year, ncessch, meps_poverty_pct)
-#   write_rds(meps, input_files)
-# }  else {
-#     meps <- read_rds(input_files)
-# }
+   write_rds(meps, input_files)
+ }  else {
+     meps <- read_rds(input_files)
+ }
 
 ```
 
@@ -333,7 +331,9 @@ meps_county_geo <- county %>%
 
 ## Add quality flags 
 
-Add quality flag
+Add quality flag based on counts of enrollment.
+Certain counties have large schools where the MEP share is right on the boundary of 20%. These counties may see large shifts in the MEPs share year-over-year, particularly if race/ethnicity groups are segregated into certain schools within the county. These can be accurate reflections based on how this metric is construciton and thus do not receive a lower quality indicator. 
+
 ```{r}
 meps_county_clean <- meps_county_geo %>% 
   mutate(share_meps20_white_quality = case_when(enrollment_white >= 30 & !is.na(share_meps20_white) ~ 1,
@@ -350,7 +350,7 @@ meps_county_clean <- meps_county_geo %>%
                                           TRUE ~ NA_integer_)) %>% 
   select(year, state, county, share_meps20_black, share_meps20_black_quality, share_meps20_hispanic, share_meps20_hispanic_quality,
          share_meps20_white, share_meps20_white_quality) %>% 
-  filter(!year %in% c(2023))
+  filter(year <= year_meps)
 ```
 
 Sort by year, state and county
@@ -358,7 +358,6 @@ Sort by year, state and county
 ```{r}
 meps_county_clean <- meps_county_clean %>% 
   arrange(year, state, county)
-
 ```
 
 ## Run quality checks and write out 
