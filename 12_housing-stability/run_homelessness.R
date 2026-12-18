@@ -2,7 +2,7 @@
 # Runner script for homelessness metric
 #
 # Years 2014-2018: Total homeless counts only (no race/ethnicity breakdown)
-# Years 2019-2022: Total + race/ethnicity subgroups
+# Years 2019-2023: Total + race/ethnicity subgroups
 
 library(quarto)
 library(here)
@@ -11,7 +11,7 @@ library(here)
 quarto_render(
   here("12_housing-stability", "homelessness.qmd"),
   output_file = "homelessness-county.html",
-  execute_params = list(geography = "county", years = 2014:2022)
+  execute_params = list(geography = "county", years = 2014:2023)
 )
 
 
@@ -19,5 +19,5 @@ quarto_render(
 quarto_render(
   here("12_housing-stability", "homelessness.qmd"),
   output_file = "homelessness-place.html",
-  execute_params = list(geography = "place", years = 2014:2022)
+  execute_params = list(geography = "place", years = 2014:2023)
 )
