@@ -8,6 +8,7 @@
 - Add 2024 data for deaths caused by injury per 100,000 people (#514).
 - Add 2024 data for numbers of reported property crimes and reported violent crimes per 100,000 people (#517). 
 - Add 2024 data for the number of juvenile arrests per 100,000 people (#518).
+- Add 2024 place-level data for the share of the voting-age population who turns out to vote (#581).
 
 ## v2026.01
 
