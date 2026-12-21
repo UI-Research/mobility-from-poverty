@@ -17,6 +17,32 @@ run_qmd_chunk("state-national-calculation-functions")
 run_qmd_chunk("state-national-output-functions")
 source(here::here("functions", "testing", "evaluate_final_data.R"))
 
+for (update_mode in c("Yes", "No")) {
+  params <- list(year = "2024", single_year_update = update_mode)
+  run_qmd_chunk("state-national-configuration")
+  stopifnot(identical(single_year_update, update_mode))
+}
+
+single_year_update <- "Yes"
+run_qmd_chunk("state-national-longitudinal-workflow")
+single_year_update <- "No"
+intermediate_dir <- tempfile("employment_test_intermediate_")
+dir.create(intermediate_dir)
+existing_years <- c("2014", "2024")
+missing_intermediates <- tryCatch(
+  {
+    run_qmd_chunk("state-national-longitudinal-workflow")
+    NULL
+  },
+  error = conditionMessage
+)
+stopifnot(
+  !is.null(missing_intermediates),
+  grepl("employment_state_national_2014.rds", missing_intermediates, fixed = TRUE),
+  grepl("employment_state_national_2024.rds", missing_intermediates, fixed = TRUE)
+)
+unlink(intermediate_dir, recursive = TRUE)
+
 n <- 120L
 acs <- tibble(
   year = 2024L,

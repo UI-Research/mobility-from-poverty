@@ -9,11 +9,8 @@ format:
     embed-resources: true
     code-fold: show
 params:
-  year: "2024"
-  ipums_extract_date: "01-20-26"
-  ipums_repwt_extract_date: "01-20-26"
-  intermediate_dir: null
-  run_all: false
+  year: "2014"
+  single_year_update: "No"
 ---
 
 *Program for the creation of state and national Employment Opportunities
@@ -38,17 +35,21 @@ are not directly comparable to the existing five-year county subgroup series.
 
 ### User Notes
 
-*Single year:* Set `year` and both extract dates in the YAML header. A
-single-year render checks the data but does not write final CSVs.
+*Single year:* Set `year` and `single_year_update: "Yes"` in the YAML header.
+Render or run all chunks to calculate and save that year's
+intermediate data locally. This overwrites any existing intermediate for that
+year; it does not write final CSVs.
 
-*All years:* Set `run_all` to `true` to calculate all available years, evaluate
-and export the final files, and render the detailed quality report. The workflow
-uses the extract dates listed below for each year.
+*All years:* After processing every year in `existing_years`, set
+`single_year_update: "No"` in the YAML header and render or run all chunks. The program
+recalculates the selected year, then combines the saved intermediates, evaluates
+and exports the final files, and renders the quality report. Existing final
+files are overwritten before the quality report is rendered. If an intermediate
+is missing, the program lists the missing files and stops.
 
 *Access and performance:* The IPUMS and AWS extract functions require the
 appropriate access. ACS microdata are large; allow substantial memory and time.
-The multi-year workflow processes each year in a separate render to limit
-memory use.
+Run one year at a time to limit memory use.
 
 ## Housekeeping
 
@@ -60,6 +61,12 @@ library(ipumsr)
 library(aws.s3)
 library(quarto)
 
+if (!isTRUE(getOption("knitr.in.progress")) || !exists("params", inherits = FALSE)) {
+  params <- rmarkdown::yaml_front_matter(
+    here::here("01_employment-opportunities", "employment_metrics_state_national.qmd")
+  )$params
+}
+
 source(here::here("functions", "API", "extract_ipums_aws.R"))
 source(here::here("functions", "API", "ipums_repwt_employment_aws.R"))
 source(here::here("functions", "testing", "evaluate_final_data.R"))
@@ -70,17 +77,27 @@ my_bucket <- "mobility-from-poverty-test"
 
 ### Configuration Parameters
 
-The extract dates are `01-13-25` for 2014-2019 and 2021-2023 and `01-20-26`
-for 2024. Use hyphens in the YAML parameters so Quarto preserves the dates as
-strings; the extract functions use underscores. Changing an extract date can
-trigger a new IPUMS pull. The all-years workflow sets these dates in its
-year loop; update that loop when changing an extract for the full series.
+The code uses extract date `01_20_26` for 2024 and `01_13_25` for every
+other selected year. The latter is the date used for 2014-2019 and 2021-2023.
+For a new year or changed extract, review and update both date assignments.
+Changing an extract date can trigger a new IPUMS pull.
+
+```{r state-national-configuration}
+ipums_extract_date <- if (params$year == "2024") "01_20_26" else "01_13_25"
+ipums_repwt_extract_date <- if (params$year == "2024") "01_20_26" else "01_13_25"
+single_year_update <- params$single_year_update
+existing_years <- c("2014", "2015", "2016", "2017", "2018", "2019",
+                    "2021", "2022", "2023", "2024")
+stopifnot(single_year_update %in% c("Yes", "No"))
+```
 
 ## Methodology Overview
 
-The target population is household residents ages 25-54. An individual is
-employed when `empstat == 1`. Estimates use person weights and 80 replicate
-weights with the JK1 method and 95% confidence intervals.
+The target population is household residents ages 25-54 outside Puerto Rico.
+An individual is employed when `empstat == 1`; `empstat == 0` is coded as
+missing, and the calculation stops if employment status is missing. Estimates
+use person weights and 80 replicate weights with the JK1 method and 95%
+confidence intervals.
 
 Estimates based on fewer than 30 unweighted person records are suppressed.
 Unsuppressed estimates receive quality grade 1; suppressed values and grades
@@ -91,17 +108,16 @@ are `NA`. County PUMA allocation grades do not apply to these direct estimates.
 Process one year at a time using the same one-year ACS person and replicate
 weight extracts as the county overall metric.
 
-```{r, eval = !params$run_all}
-ipums_extract_date <- gsub("-", "_", params$ipums_extract_date, fixed = TRUE)
-ipums_repwt_extract_date <- gsub("-", "_", params$ipums_repwt_extract_date, fixed = TRUE)
+```{r}
 acs_surveys <- list(paste0("us", params$year, "a"))
 ```
 
 ### Person-Level Data
 
-Read the person extract and retain the variables needed for this metric.
+Read the person extract, select adults ages 25-54, and retain the variables
+needed for this metric.
 
-```{r, eval = !params$run_all}
+```{r}
 message(
   "ACS year: ", params$year,
   "; person extract date: ", ipums_extract_date,
@@ -129,7 +145,7 @@ acs <- extract_ipums_aws(
 
 Read the person replicate weights for the same year.
 
-```{r, eval = !params$run_all}
+```{r}
 repwts <- ipums_repwt_employment_aws(
   extract_name = paste0("employment_replicate_weights", params$year, "_1year"),
   extract_date = ipums_repwt_extract_date,
@@ -149,7 +165,7 @@ Join on sample, household serial number, and person number. The concatenated
 person identifier is not unique in every year. Check that the keys are unique
 and that every person record has matching weights.
 
-```{r, eval = !params$run_all}
+```{r}
 person_key <- c("sample", "cbserial", "cbpernum")
 stopifnot(
   !anyNA(acs[person_key]),
@@ -169,12 +185,12 @@ rm(acs, repwts)
 Check the year and vacancy values, then select household residents and define
 employment status.
 
-```{r, eval = !params$run_all}
+```{r}
 stopifnot(all(acs_combined$year == as.integer(params$year)))
 stopifnot(all(acs_combined$vacancy == 0))
 ```
 
-```{r state-national-population, eval = !params$run_all}
+```{r state-national-population}
 acs_clean <- acs_combined %>%
   filter(
     age >= 25, age <= 54,
@@ -190,10 +206,13 @@ acs_clean <- acs_combined %>%
 
 ### Create Race/Ethnicity Variable
 
-Hispanic respondents are grouped together. Non-Hispanic respondents are
-classified as White, Black, or other races and ethnicities.
+Respondents whose Hispanic origin is not `"Not Hispanic"` are classified as
+Hispanic. Otherwise, race is classified as White, Black, or other races and
+ethnicities. If Hispanic origin is missing, a nonmissing race can still
+determine the race/ethnicity group; records that do not match a case are missing
+the group.
 
-```{r state-national-race, eval = !params$run_all}
+```{r state-national-race}
 acs_clean <- acs_clean %>%
   mutate(
     subgroup_race = case_when(
@@ -209,7 +228,7 @@ acs_clean <- acs_clean %>%
 
 Use the IPUMS sex variable to define the existing male and female groups.
 
-```{r state-national-gender, eval = !params$run_all}
+```{r state-national-gender}
 acs_clean <- acs_clean %>%
   mutate(
     subgroup_gender = case_when(
@@ -222,9 +241,11 @@ acs_clean <- acs_clean %>%
 ### Create Disability Variable
 
 Classify a person as having a disability when any of the five available
-difficulty indicators is affirmative, matching the existing subgroup metric.
+difficulty indicators is affirmative. All other records are classified as
+without a disability, including records with missing difficulty indicators
+and no affirmative indicator.
 
-```{r state-national-disability, eval = !params$run_all}
+```{r state-national-disability}
 acs_clean <- acs_clean %>%
   mutate(
     subgroup_disability = case_when(
@@ -240,7 +261,7 @@ acs_clean <- acs_clean %>%
 
 Check the resulting population and subgroup counts.
 
-```{r, eval = !params$run_all}
+```{r}
 rm(acs_combined)
 gc()
 
@@ -255,12 +276,17 @@ count(acs_clean, subgroup_disability)
 Calculate overall estimates by state and for the nation, and state and national estimates
 by race/ethnicity, gender, and disability. These are one-year estimates and
 are not directly comparable to the existing five-year subgroup series.
-Replicate-weight confidence intervals use the existing JK1 survey settings.
-They use the existing `survey_mean()` default of 95% confidence; replicate
-totals and the survey degrees of freedom are calculated in chunks to reduce
-memory use.
-Cells with fewer than 30 unweighted person records are suppressed, matching
-the existing sample-size threshold without PUMA allocation.
+Replicate-weight confidence intervals use the existing JK1 settings and a 95%
+confidence level. Weighted totals and the survey degrees of freedom are
+calculated in chunks to reduce memory use; confidence bounds are constrained
+to the interval from 0 to 1.
+
+Cells with fewer than 30 unweighted person records are suppressed. This uses
+the same numeric threshold as the county metric, but not its PUMA allocation
+or effective sample count. Missing race/ethnicity or gender values trigger a
+warning and are excluded from the corresponding national subgroup estimates.
+The state subgroup output is expanded to include the expected categories,
+including cells with no records.
 
 ```{r state-national-calculation-functions}
 calc_state_national <- function(acs) {
@@ -410,7 +436,7 @@ calc_state_national <- function(acs) {
 }
 ```
 
-```{r, eval = !params$run_all}
+```{r}
 results <- calc_state_national(acs_clean)
 results$state
 results$national
@@ -418,11 +444,12 @@ results$state_subgroups
 results$national_subgroups
 ```
 
-Check the coverage and independently recalculate the weighted overall means.
-The one-year U.S. sample should contain the 50 states and the District of
-Columbia. All eight expected national subgroup categories should be present.
+Check for 51 state estimates, one national estimate, and all eight national
+subgroup categories. Independently recalculate state and national overall
+means and national subgroup means, and check their confidence bounds. These
+annual checks do not include state subgroup estimates.
 
-```{r, eval = !params$run_all}
+```{r}
 expected_subgroups <- tibble(
   subgroup_type = c(rep("race-ethnicity", 4), rep("gender", 2), rep("disability", 2)),
   subgroup = c(
@@ -482,30 +509,16 @@ stopifnot(
 )
 ```
 
-## Save annual calculations
+## Write Out Intermediate Data
 
-A single-year render checks the specified year without writing final CSVs. The
-full longitudinal workflow renders this QMD separately for each year to limit
-memory use, then assembles, grades, evaluates, and writes the eight state and
-national overall and subgroup files. Each subgroup file includes an overall
-row for its geography and year. Set `run_all` to `true` to run the full workflow:
+Save the selected year's results as a local RDS file in the intermediate
+folder, overwriting an existing file for that year. These files are used to
+assemble the longitudinal series after every year has been processed.
 
-```{r, eval = FALSE}
-quarto::quarto_render(
-  here::here("01_employment-opportunities", "employment_metrics_state_national.qmd"),
-  execute_dir = here::here(),
-  execute_params = list(run_all = TRUE)
-)
-```
-
-```{r, eval = !params$run_all}
-if (!is.null(params$intermediate_dir)) {
-  stopifnot(dir.exists(params$intermediate_dir))
-  saveRDS(
-    results,
-    file.path(params$intermediate_dir, paste0("employment_", params$year, ".rds"))
-  )
-}
+```{r}
+intermediate_dir <- here::here("01_employment-opportunities", "data", "intermediate")
+stopifnot(dir.exists(intermediate_dir))
+saveRDS(results, file.path(intermediate_dir, paste0("employment_state_national_", params$year, ".rds")))
 ```
 
 ## Assemble Longitudinal Data and Add Quality Flags
@@ -616,57 +629,38 @@ finalize_state_national_outputs <- function(outputs) {
 
 ## Final Test and Export
 
-The full workflow renders each year separately, checks expected row counts,
+The program combines the saved annual results, checks expected row counts,
 and runs `evaluate_final_data()` on all eight outputs before writing the CSVs.
-It also renders the detailed quality report.
+It then renders the quality report, which reads the final CSVs and the county
+overall CSV. When `single_year_update` is `"Yes"`, these steps are skipped.
+The report currently expects 2014-2019 and 2021-2024; update it and the
+evaluation forms as needed when changing the years.
 
 ```{r state-national-longitudinal-workflow}
-run_state_national_years <- function() {
-  years <- c(2014:2019, 2021:2024)
-  output_dir <- here::here("01_employment-opportunities", "data", "intermediate")
-  stopifnot(dir.exists(output_dir))
-
-  work_dir <- tempfile("employment_state_national_")
-  dir.create(work_dir)
-  on.exit(unlink(work_dir, recursive = TRUE), add = TRUE)
-
-  report <- file.path(work_dir, "employment_metrics_state_national.qmd")
-  stopifnot(file.copy(
-    here::here("01_employment-opportunities", "employment_metrics_state_national.qmd"),
-    report
-  ))
-
-  for (year in years) {
-    extract_date <- if (year == 2024) "01-20-26" else "01-13-25"
-    message("Calculating ", year)
-    quarto::quarto_render(
-      input = report,
-      execute_dir = here::here(),
-      execute_params = list(
-        year = as.character(year),
-        ipums_extract_date = extract_date,
-        ipums_repwt_extract_date = extract_date,
-        intermediate_dir = work_dir,
-        run_all = FALSE
-      )
+if (single_year_update == "No") {
+  annual_paths <- file.path(
+    intermediate_dir, paste0("employment_state_national_", existing_years, ".rds")
+  )
+  missing_paths <- annual_paths[!file.exists(annual_paths)]
+  if (length(missing_paths) > 0) {
+    stop(
+      "Missing annual intermediate files: ", paste(basename(missing_paths), collapse = ", "),
+      ". Set single_year_update to 'Yes' and process the missing years first."
     )
   }
-
-  annual_paths <- file.path(work_dir, paste0("employment_", years, ".rds"))
-  stopifnot(all(file.exists(annual_paths)))
   annual_results <- map(annual_paths, readRDS)
   outputs <- assemble_state_national_outputs(annual_results)
 
   stopifnot(
-    nrow(outputs$state_all) == 51 * length(years),
-    nrow(outputs$national_all) == length(years),
-    nrow(outputs$`state_race-ethnicity`) == 5 * 51 * length(years),
-    nrow(outputs$state_gender) == 3 * 51 * length(years),
-    nrow(outputs$state_disability) == 3 * 51 * length(years),
-    nrow(outputs$`national_race-ethnicity`) == 5 * length(years),
-    nrow(outputs$national_gender) == 3 * length(years),
-    nrow(outputs$national_disability) == 3 * length(years),
-    all(map_lgl(outputs, ~setequal(.x$year, years)))
+    nrow(outputs$state_all) == 51 * length(existing_years),
+    nrow(outputs$national_all) == length(existing_years),
+    nrow(outputs$`state_race-ethnicity`) == 5 * 51 * length(existing_years),
+    nrow(outputs$state_gender) == 3 * 51 * length(existing_years),
+    nrow(outputs$state_disability) == 3 * 51 * length(existing_years),
+    nrow(outputs$`national_race-ethnicity`) == 5 * length(existing_years),
+    nrow(outputs$national_gender) == 3 * length(existing_years),
+    nrow(outputs$national_disability) == 3 * length(existing_years),
+    all(map_lgl(outputs, ~setequal(.x$year, as.integer(existing_years))))
   )
 
   final_outputs <- finalize_state_national_outputs(outputs)
@@ -725,7 +719,9 @@ run_state_national_years <- function() {
     "01_employment-opportunities",
     "employment_state_national_quality_checks.html"
   )
-  report_source <- file.path(work_dir, "employment_state_national_quality_checks.qmd")
+  report_dir <- tempfile("employment_quality_")
+  dir.create(report_dir)
+  report_source <- file.path(report_dir, "employment_state_national_quality_checks.qmd")
   stopifnot(file.copy(
     here::here(
       "01_employment-opportunities",
@@ -734,108 +730,111 @@ run_state_national_years <- function() {
     report_source
   ))
   quarto::quarto_render(input = report_source, execute_dir = here::here())
-  report_html <- file.path(work_dir, "employment_state_national_quality_checks.html")
+  report_html <- file.path(report_dir, "employment_state_national_quality_checks.html")
   stopifnot(
     file.exists(report_html),
     file.copy(report_html, report_path, overwrite = TRUE)
   )
 
-  provisional_paths <- file.path(
-    output_dir,
-    paste0("metrics_employment_", names(outputs), "_1year_provisional_longitudinal.csv")
-  )
-  unlink(provisional_paths[file.exists(provisional_paths)])
-  final_outputs
-}
-
-if (isTRUE(params$run_all)) {
-  final_outputs <- run_state_national_years()
+  unlink(report_dir, recursive = TRUE)
 }
 ```
 
 ## Validation
 
-The following summaries and figures are shown when `run_all` is `true`.
+The following summaries and figures are shown when `single_year_update` is `"No"`.
 The detailed quality report also checks subgroup coverage, confidence bounds,
 quality grades, and state/county comparisons.
 
 ### Counts, Missing Values, and Quality
 
-Tabulate the number of records and suppressed estimates by file and year.
+Tabulate the number of records, suppressed estimates, and minimum and maximum
+unsuppressed estimates by file and year. Subgroup files include their overall
+rows in these summaries.
 
-```{r, eval = params$run_all}
-all_metrics <- bind_rows(final_outputs, .id = "file")
+```{r}
+if (single_year_update == "No") {
+  all_metrics <- bind_rows(final_outputs, .id = "file")
 
-all_metrics %>%
-  group_by(file, year) %>%
-  summarise(
-    rows = n(),
-    suppressed = sum(is.na(share_employed)),
-    minimum = if (all(is.na(share_employed))) NA_real_ else min(share_employed, na.rm = TRUE),
-    maximum = if (all(is.na(share_employed))) NA_real_ else max(share_employed, na.rm = TRUE),
-    .groups = "drop"
-  )
+  all_metrics %>%
+    group_by(file, year) %>%
+    summarise(
+      rows = n(),
+      suppressed = sum(is.na(share_employed)),
+      minimum = if (all(is.na(share_employed))) NA_real_ else min(share_employed, na.rm = TRUE),
+      maximum = if (all(is.na(share_employed))) NA_real_ else max(share_employed, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
 ```
 
-```{r, eval = params$run_all}
-all_metrics %>%
-  count(file, year, share_employed_quality)
+```{r}
+if (single_year_update == "No") {
+  all_metrics %>%
+    count(file, year, share_employed_quality)
+}
 ```
 
 ### State and National Distributions
 
 Compare the distribution of state estimates across years.
 
-```{r, eval = params$run_all}
-final_outputs$state_all %>%
-  ggplot(aes(x = factor(year), y = share_employed)) +
-  geom_boxplot(outlier.alpha = 0.2) +
-  theme_minimal() +
-  labs(
-    title = "State employment estimates by year",
-    x = "ACS year",
-    y = "Share employed, ages 25-54"
-  )
+```{r}
+if (single_year_update == "No") {
+  final_outputs$state_all %>%
+    ggplot(aes(x = factor(year), y = share_employed)) +
+    geom_boxplot(outlier.alpha = 0.2) +
+    theme_minimal() +
+    labs(
+      title = "State employment estimates by year",
+      x = "ACS year",
+      y = "Share employed, ages 25-54"
+    )
+}
 ```
 
 Show national estimates and their confidence intervals over time.
 
-```{r, eval = params$run_all}
-final_outputs$national_all %>%
-  ggplot(aes(x = year, y = share_employed)) +
-  geom_line() +
-  geom_point() +
-  geom_errorbar(aes(ymin = share_employed_lb, ymax = share_employed_ub), width = 0.15) +
-  scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
-  theme_minimal() +
-  labs(
-    title = "National employment estimates",
-    x = "ACS year",
-    y = "Share employed, ages 25-54"
-  )
+```{r}
+if (single_year_update == "No") {
+  final_outputs$national_all %>%
+    ggplot(aes(x = year, y = share_employed)) +
+    geom_line() +
+    geom_point() +
+    geom_errorbar(aes(ymin = share_employed_lb, ymax = share_employed_ub), width = 0.15) +
+    scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
+    theme_minimal() +
+    labs(
+      title = "National employment estimates",
+      x = "ACS year",
+      y = "Share employed, ages 25-54"
+    )
+}
 ```
 
 Compare the national subgroup series.
 
-```{r, eval = params$run_all}
-bind_rows(
-  final_outputs$`national_race-ethnicity` %>% mutate(file_group = "race-ethnicity"),
-  final_outputs$national_gender %>% mutate(file_group = "gender"),
-  final_outputs$national_disability %>% mutate(file_group = "disability")
-) %>%
-  filter(subgroup_type != "all") %>%
-  ggplot(aes(x = year, y = share_employed, color = subgroup)) +
-  geom_line() +
-  geom_point() +
-  facet_wrap(vars(file_group), scales = "free_y") +
-  scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
-  theme_minimal() +
-  labs(
-    title = "National employment estimates by subgroup",
-    x = "ACS year",
-    y = "Share employed, ages 25-54",
-    color = "Subgroup"
-  )
+```{r}
+if (single_year_update == "No") {
+  bind_rows(
+    final_outputs$`national_race-ethnicity` %>% mutate(file_group = "race-ethnicity"),
+    final_outputs$national_gender %>% mutate(file_group = "gender"),
+    final_outputs$national_disability %>% mutate(file_group = "disability")
+  ) %>%
+    filter(subgroup_type != "all") %>%
+    ggplot(aes(x = year, y = share_employed, color = subgroup)) +
+    geom_line() +
+    geom_point() +
+    facet_wrap(vars(file_group), scales = "free_y") +
+    scale_x_continuous(breaks = sort(unique(final_outputs$national_all$year))) +
+    theme_minimal() +
+    labs(
+      title = "National employment estimates by subgroup",
+      x = "ACS year",
+      y = "Share employed, ages 25-54",
+      color = "Subgroup"
+    )
+}
 ```
 
 ## Expected Outputs
