@@ -36,8 +36,8 @@ overall
 - **Connecticut**: Debt in America does not have data for CT planning regions
 in 2023/2025/2026 data, only original counties
 - **2025 and 2026 Data**: The 2025 Debt in America files are no longer available
-online, so the raw 2025 and 2026 files are read from snapshot copies on Box
-(see [Box Drive Setup](#box-drive-setup) below)
+online, so the raw 2025 and 2026 files are read from local copies saved in
+`04_financial-security/raw/` (see [Raw Data Setup](#raw-data-setup) below)
 - **Medical Debt Reporting**: Starting in 2022, the three nationwide 
 credit-reporting companies made significant changes to medical debt reporting.
 These changes reduced the share of people with medical debt in collections
@@ -46,33 +46,66 @@ with *actual* medical debt in collections. Because of this we removed the medica
 
 For more details, see the [Technical Appendix](https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2026/11/09/Debt%20in%20America%20Technical%20Appendix%202026.pdf)
 
-## Box Drive Setup
+## Raw Data Setup
 
-The raw 2025 and 2026 Debt in America files are stored on Box at:
+The raw 2025 and 2026 Debt in America files are not stored in this repository
+(`raw/` is listed in `.gitignore`). Before running this document, download
+them from Box and save them locally:
 
-- `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/August 2025`
-- `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/November 2026`
-
-This document finds these folders using the `BOX_DIR` environment variable,
-which must point to the root of your Box Drive folder (the folder that
-contains `Data/`). To set it up:
-
-1. Install [Box Drive] and sign in with your Urban Institute account. Make sure you have access to the
-`Data/UMI Raw Data` folder. Contact helpdesk if you don't have Box Drive installed.
-2. Find the local path to your Box Drive folder. On Windows this is usually
-`C:/Users/<your-username>/Box`; on Mac it is usually
-`~/Library/CloudStorage/Box-Box`.
-3. Open your user-level `.Renviron` file by running
-`usethis::edit_r_environ()` in R (or open `~/.Renviron` in a text editor).
-4. Add a line like the following, using forward slashes and no trailing slash:
+1. In Box, go to `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/`.
+Contact the Upward Mobility data team if you don't have access.
+2. Download the `August 2025` and `November 2026` folders (select each folder
+and choose **Download**). Unzip them if Box downloads them as `.zip` files.
+3. In your local copy of this repository, create the folder
+`04_financial-security/raw/` if it does not already exist.
+4. Move both folders into `04_financial-security/raw/`, keeping the original
+folder and file names. The result should look like this:
 
     ```
-    BOX_DIR=C:/Users/<your-username>/Box
+    04_financial-security/
+    └── raw/
+        ├── August 2025/
+        │   ├── Debt in America County-Level Overall Debt.xlsx
+        │   └── ...
+        └── November 2026/
+            ├── Debt in America County-Level Overall Debt.xlsx
+            └── ...
     ```
 
-5. Save the file and restart R. Confirm the setup with
-`Sys.getenv("BOX_DIR")` and `dir.exists(box_debt_path)` after running the
-setup chunk below.
+Only `Debt in America County-Level Overall Debt.xlsx` from each folder is used
+below. The setup chunk stops with an error if either file is missing.
+
+### Adding a New Year of Data
+
+Each new Debt in America release is saved in its own folder named after the
+month and year the data were released (for example, `November 2027`). To add a
+new year:
+
+1. **Archive the release on Box.** Download the county-, state-, and
+national-level files and the Technical Appendix from the
+[Urban Data Catalog](https://datacatalog.urban.org/) and save them on Box in a
+new `Month Year` folder under the current round, for example
+`Data/UMI Raw Data/Metrics_2027_round/04_financial-security/November 2027`.
+Keep copies of earlier releases on Box. Older files are often removed from the
+Urban Data Catalog after a new release.
+2. **Save the folder locally.** Download the new `Month Year` folder into
+`04_financial-security/raw/`, alongside the existing folders. Keep all of
+the earlier folders, because the earlier years are still built from them.
+3. **Update this document:**
+    - Add `"Month Year"` to the folder names in `raw_files` in the setup chunk.
+    - Copy the most recent year's data section (for example, `data-2026`),
+    and change the section title, chunk label, folder name, `year`, and object name.
+    - Add the new object to `bind_rows()` in the `combine-years` chunk.
+    - Update the years, methodology notes, Data Source link, Technical Appendix
+    link, and test date in the text.
+4. **Check the column names.** `process_debt_data()` expects the
+`Share with any debt in collections, ...` columns used in the 2023–2026 files.
+If the new file uses different column names, update the `rename()` step in
+`process_debt_data()`.
+5. **Update the evaluation forms.** Add the new year to the "All Years" field in
+both `99a_final-evaluation/evaluation_form_overall_debt_coll_*_county_MZ.csv`
+files.
+6. Render this document and confirm that both final data tests pass.
 
 ```{r setup}
 library(tidyverse)
@@ -83,17 +116,20 @@ library(here)
 # Set output path
 output_path <- here("04_financial-security/final")
 
-# Box Drive location of archived raw Debt in America files
-box_dir <- Sys.getenv("BOX_DIR")
-if (box_dir == "") {
-  stop("BOX_DIR is not set. See the 'Box Drive Setup' section of this document.")
-}
+# Local copies of raw Debt in America files (see Raw Data Setup)
+raw_path <- here("04_financial-security/raw")
 
-box_debt_path <- file.path(
-  box_dir, "Data/UMI Raw Data/Metrics_2026_round/04_financial-security"
+raw_files <- file.path(
+  raw_path,
+  c("August 2025", "November 2026"),
+  "Debt in America County-Level Overall Debt.xlsx"
 )
-if (!dir.exists(box_debt_path)) {
-  stop(glue("Box folder not found: {box_debt_path}. Check that BOX_DIR is correct and Box Drive is running."))
+missing_files <- raw_files[!file.exists(raw_files)]
+if (length(missing_files) > 0) {
+  stop(glue(
+    "Raw data file(s) not found:\n{paste(missing_files, collapse = '\n')}\n",
+    "See the 'Raw Data Setup' section of this document."
+  ))
 }
 ```
 
@@ -246,12 +282,12 @@ message("✓ Successfully processed 2023 debt collections data (overall + medica
 
 **Source**: Debt in America (credit bureau data from August 2025, released 
 November 2025). These files are no longer available on the Urban Data Catalog, 
-so we read the archived copy saved on Box Drive.
+so we read the local copy saved in `raw/August 2025`.
 
 ```{r data-2025}
 data_2025 <-
   read_excel(file.path(
-    box_debt_path, "August 2025", "Debt in America County-Level Overall Debt.xlsx"
+    raw_path, "August 2025", "Debt in America County-Level Overall Debt.xlsx"
   )) |>
   process_debt_data(year = 2025, category = "overall")
 
@@ -261,13 +297,13 @@ message("✓ Successfully processed 2025 debt collections data (overall only)")
 ## 2026 Data (Overall Only)
 
 **Source**: Debt in America (credit bureau data from August 2026, released 
-November 2026), read from the archived copy saved on Box Drive. The same file is 
+November 2026), read from the local copy saved in `raw/November 2026`. The same file is 
 also available from the [Debt in America 2026 Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2026).
 
 ```{r data-2026}
 data_2026 <-
   read_excel(file.path(
-    box_debt_path, "November 2026", "Debt in America County-Level Overall Debt.xlsx"
+    raw_path, "November 2026", "Debt in America County-Level Overall Debt.xlsx"
   )) |>
   process_debt_data(year = 2026, category = "overall")
 
