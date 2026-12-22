@@ -43,20 +43,29 @@ library(curl)
 
 options(scipen = 999, timeout = 1800)
 
+source(here::here("functions", "testing", "evaluate_final_data.R"))       # Validates final output
+
 ```
 
 ## Program Overview {#program-overview}
 
 Original data pulled from the EPA website:
 
-[2020 Data](https://www.epa.gov/AirToxScreen/2019-airtoxscreen-assessment-results#nationwide)
+[2020 Data](https://www.epa.gov/AirToxScreen/2020-airtoxscreen-assessment-results#nationwide)
 [2019 Data](https://www.epa.gov/AirToxScreen/2019-airtoxscreen-assessment-results#nationwide) [2018 Data](https://www.epa.gov/AirToxScreen/2018-airtoxscreen-assessment-results#nationwide) [2014 Data](https://www.epa.gov/national-air-toxics-assessment/2014-nata-assessment-results)
 
 Downloaded data is available in the Air Quality folder inside the Metrics_2024_round [box folder](https://urbanorg.box.com/s/n82wl2bv8n2nmrdcgwa07q1dyn5bldvc).
 
 Description:
 
-This code updates the program titled AirTox_2018_clean.R which was written by Rebecca Marx and was last updated April 4, 2023. The program recreates Rebecca's steps and adds environmental hazards data for 2019.Note that the EPA uses the same list of census tracts in all years.
+This code updates the program titled AirTox_2018_clean.R which was written by Rebecca Marx and was last updated April 4, 2023. The program recreates Rebecca's steps and adds environmental hazards data for 2019. Note that the EPA uses the same list of census tracts in all years.
+
+*2026 Methodology Change*
+
+Starting in the 2020 Air Tox screen (released 2025) the EPA started to limit the hazard risks covered in these data to only include Cancer risk. In order to update this metric and keep the time series consistent we changed the methodology in 2026 such that the index is based solely on cancer risk in the air, removing neurological and respiratory risk from prior years. 
+
+We evaluated how this change impacted previous years of the metric and found that on a location-by-location basis the change in index rank was minimal. 
+
 
 ## Read data {#read-data}
 
@@ -304,10 +313,17 @@ Join onto the ACS tract data so we know we are only keeping census tract level d
 
 ```{r}
 enviro_all_tracts <- acs_tracts %>% 
-  select(GEOID, year) %>% 
-  left_join(enviro_all_clean, by = c("GEOID" = "tract", "year" = "year")) %>% 
+   mutate(geoid = case_when(                                
+      GEOID ==  "02270000100" & year == 2014 ~ "02158000100",
+      GEOID ==  "46113940500" & year == 2014 ~ "46102940500",
+      GEOID ==  "46113940800" & year == 2014 ~ "46102940800",
+      GEOID ==  "46113940900" & year == 2014 ~ "46102940900", 
+      TRUE ~ GEOID
+    )) %>% 
+  select(geoid, year) %>% 
+  left_join(enviro_all_clean, by = c("geoid" = "tract", "year" = "year")) %>% 
   filter(!is.na(tract_id)) %>% 
-  rename(tract = GEOID)
+  rename(tract = geoid)
 ```
 
 This leaves us with approximately 72,525 tracts per year between 2014 and 2019 (note 2014 has one additional tract). In 2020 the EPA swithced to 2020 census tracts which increases the count to 83,848. Looking at the removed tracts, these are all cases where the EPA did not have tract level information. Many of these have small population counts.
@@ -508,7 +524,7 @@ Read in crosswalk file with all counties.
 
 ```{r}
 county_crosswalk <- read_csv(here::here("geographic-crosswalks", "data", "crosswalk_puma_to_county.csv")) %>% 
-  filter(crosswalk_period == "pre-2022") %>% 
+  filter(crosswalk_period == "2012") %>% 
   select(state = statefip, county) %>% 
   unique() %>% 
   filter(state != 72) %>% 
@@ -696,7 +712,8 @@ Match file to data standards
 
 ```{r}
 final_data_county <- airtox_county_all %>%
-  mutate(index_air_hazard_quality = if_else(na_perc >= .05,2,1)) %>%
+  mutate(na_perc = ifelse(is.nan(index_air_hazard), NA_integer_, na_perc),
+         index_air_hazard_quality = if_else(na_perc >= .05,2,1)) %>%
   arrange(year,
           state,
           county,
@@ -791,7 +808,7 @@ Read in file with just places used in UMF data.
 
 ```{r}
 place_file <- read_csv(here::here("geographic-crosswalks", "data", "crosswalk_puma_to_place.csv")) %>% 
-  filter(crosswalk_period == "pre-2022") %>% 
+  filter(crosswalk_period == "2022") %>% 
   select(state = statefip, place) %>% 
   unique() %>% 
    mutate(year1 = "2020",
@@ -847,7 +864,7 @@ haz_index_place_all <- left_join(
   
 )
   
-stopifnot(nrow(haz_index_place_all) == 485 * 4)
+stopifnot(nrow(haz_index_place_all) == 486 * 4)
 ```
 
 ### Poverty level
@@ -902,7 +919,7 @@ hazard_by_pov_sub_place <- haz_index_sub_pov_expand %>%
          place = str_sub(place_id, 3, 8)) %>%
   filter(!is.na(subgroup))
 
-stopifnot(nrow(hazard_by_pov_sub_place) == 485 * 4 *2)
+stopifnot(nrow(hazard_by_pov_sub_place) == 486 * 4 *2)
 ```
 
 ### Neighborhood race status
@@ -954,7 +971,7 @@ hazard_by_race_sub_place <- haz_index_sub_race_expand %>%
          place = str_sub(place_id, 3, 8)) %>%
   filter(!is.na(subgroup))
 
-stopifnot(nrow(hazard_by_race_sub_place) == 485 * 4 *3)
+stopifnot(nrow(hazard_by_race_sub_place) == 486 * 4 *3)
 ```
 
 ### Clean data
@@ -967,6 +984,7 @@ bind_data_place <- all_enviro_place %>%
   bind_rows(hazard_by_pov_sub_place) %>%
   bind_rows(hazard_by_race_sub_place) %>%
   mutate(
+    na_perc = ifelse(is.nan(index_air_hazard), NA_integer_, na_perc),
     index_air_hazard_quality = if_else(na_perc >= .05,2,1)
           ) %>%
   select(-na_perc) 
@@ -1011,6 +1029,42 @@ final_data_place_all <- final_data_place %>%
   select(-subgroup_type, -subgroup)
 ```
 
+# Quality checks
+
+Run the final file evaluation tests
+
+### County-level evaluation 
+
+```{r}
+evaluate_final_data(data = final_data_county_all, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_county.csv"), geography = "county", subgroups = FALSE, confidence_intervals = FALSE)
+
+county_sub_pov <- final_data_county_sub %>% 
+  filter(subgroup_type %in% c("all", "poverty"))
+
+evaluate_final_data(data = county_sub_pov, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_poverty_county.csv"), geography = "county", subgroups = TRUE, confidence_intervals = FALSE)
+
+county_sub_race <- final_data_county_sub %>% 
+  filter(subgroup_type %in% c("all", "race-ethnicity"))
+
+evaluate_final_data(data = county_sub_race, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_race_eth_county.csv"), geography = "county", subgroups = TRUE, confidence_intervals = FALSE)
+```
+
+### Place-level evaluation 
+
+```{r}
+evaluate_final_data(data = final_data_place_all, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_place.csv"), geography = "place", subgroups = FALSE, confidence_intervals = FALSE)
+
+final_data_place_pov <- final_data_place %>% 
+  filter(subgroup_type %in% c("all", "poverty"))
+
+evaluate_final_data(data = final_data_place_pov, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_poverty_place.csv"), geography = "place", subgroups = TRUE, confidence_intervals = FALSE)
+
+final_data_place_race <- final_data_place %>% 
+  filter(subgroup_type %in% c("all", "race-ethnicity"))
+
+evaluate_final_data(data = final_data_place_race, exp_form_path = here::here("99a_final-evaluation", "evaluation_form_air_quality_race_eth_place.csv"), geography = "place", subgroups = TRUE, confidence_intervals = FALSE)
+```
+
 #save files
 
 ## County
@@ -1020,13 +1074,7 @@ Save county all and county subgroup data for 2019
 ```{r}
 write_csv(final_data_county_all, here::here("19_environmental-quality", "data", "final", "environment_county_longitudinal.csv"))
 
-county_sub_pov <- final_data_county_sub %>% 
-  filter(subgroup_type %in% c("all", "poverty"))
-
 write_csv(county_sub_pov, here::here("19_environmental-quality", "data", "final", "environment_county_poverty_longitudinal.csv"))
-
-county_sub_race <- final_data_county_sub %>% 
-  filter(subgroup_type %in% c("all", "race-ethnicity"))
 
 write_csv(county_sub_race, here::here("19_environmental-quality", "data", "final", "environment_county_race-ethnicity_longitudinal.csv"))
 ```
@@ -1036,16 +1084,9 @@ write_csv(county_sub_race, here::here("19_environmental-quality", "data", "final
 Save place all and place subgroup data for 2019
 
 ```{r}
-
 write_csv(final_data_place_all, here::here("19_environmental-quality", "data", "final", "environment_place_longitudinal.csv"))
 
-final_data_place_pov <- final_data_place %>% 
-  filter(subgroup_type %in% c("all", "poverty"))
-
 write_csv(final_data_place_pov, here::here("19_environmental-quality", "data", "final", "environment_place_poverty_longitudinal.csv"))
-
-final_data_place_race <- final_data_place %>% 
-  filter(subgroup_type %in% c("all", "race-ethnicity"))
 
 write_csv(final_data_place_race, here::here("19_environmental-quality", "data", "final", "environment_place_race-ethnicity_longitudinal.csv"))
 ```
