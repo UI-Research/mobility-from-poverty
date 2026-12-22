@@ -286,3 +286,252 @@ merged_associations %>%
   arrange(year, state, county) %>%
   write_csv(here("15_social-capital/final/social_associations_all_county.csv"))
 ```
+
+
+# National/State
+
+This section creates the same metric for states (50 states and DC) and the nation, for every year in the county file.
+
+- We pull state and national establishment counts directly from the CBP instead of adding up our county results. Since 2017, the CBP leaves out any county-industry cell with fewer than three establishments, so county sums miss associations in small counties. State and national cells are rarely that small.
+- The NAICS codes, years, rounding, and variable names are the same as in the county file, so the three geographies can be compared.
+- The final files have the columns `year`, `state` (state file only), the metric, and its quality flag.
+
+## Import the state and national CBP data
+
+At the state and national levels, the CBP also breaks out each industry by legal form of organization (`LFO`) and establishment size (`EMPSZES`). We ask for the "all establishments" rows (code `001` for both), so we don't count the same establishment more than once.
+
+We keep one row per NAICS code for now. We need the detail to see which codes the CBP left out.
+
+```{r}
+#| label: get-state-national-cbp
+
+fetch_cbp_by_naics <- function(year, region) {
+  Sys.sleep(2) # Add a delay to avoid rate limiting
+
+  naics_var <- if_else(year <= 2016, "NAICS2012", "NAICS2017")
+
+  getCensus(
+    name = "cbp",
+    vintage = year,
+    vars = c("ESTAB", naics_var),
+    region = region,
+    LFO = "001",
+    EMPSZES = "001"
+  ) |>
+    as_tibble() |>
+    rename(naics = all_of(naics_var), orgs = ESTAB) |>
+    filter(naics %in% naics_codes_to_keep) |>
+    mutate(year = year, orgs = as.numeric(orgs)) |>
+    # The national pull has no state column, so we use any_of()
+    select(year, any_of("state"), naics, orgs)
+}
+
+# Like the county data, save each pull so we only call the API once
+get_cbp_by_naics <- function(geography, region) {
+  file_path <- file.path(data_dir, paste0("cbp_", geography, ".csv"))
+
+  if (!file.exists(file_path)) {
+    map(years, fetch_cbp_by_naics, region = region) |>
+      bind_rows() |>
+      write_csv(file_path)
+  }
+
+  # Read NAICS codes and FIPS codes as text to keep the leading zeros
+  read_csv(file_path, col_types = cols(state = "c", naics = "c", .default = "d"))
+}
+
+cbp_state <- get_cbp_by_naics("state", region = "state:*") |>
+  # Puerto Rico and the other territories are not in our county universe
+  filter(state %in% pop$state)
+
+cbp_national <- get_cbp_by_naics("national", region = "us:*")
+```
+
+**Check:** Is there only one row per geography, year, and NAICS code? A duplicate would mean that a breakdown (`LFO` or `EMPSZES`) is still in the data and we would double count.
+
+```{r}
+#| label: check-state-national-duplicates
+stopifnot(nrow(cbp_state) == nrow(distinct(cbp_state, year, state, naics)))
+stopifnot(nrow(cbp_national) == nrow(distinct(cbp_national, year, naics)))
+```
+
+**Check:** Does the national data have all 10 NAICS codes in every year, with no missing counts?
+
+```{r}
+#| label: check-national-complete
+stopifnot(nrow(cbp_national) == length(years) * length(naics_codes_to_keep))
+stopifnot(!anyNA(cbp_national$orgs), !anyNA(cbp_state$orgs))
+```
+
+## Add up the associations and the population
+
+A state can have fewer than 10 NAICS codes in the data. Before 2017, that means it had no establishments with that code. From 2017 on, it can also mean the state had one or two, which the CBP doesn't publish. We count these codes because each one could hide up to two associations.
+
+```{r}
+#| label: sum-state-national-orgs
+state_orgs <- cbp_state |>
+  summarize(
+    count_orgs = sum(orgs),
+    missing_codes = length(naics_codes_to_keep) - n(),
+    .by = c(year, state)
+  ) |>
+  mutate(max_hidden_orgs = if_else(year >= 2017, 2 * missing_codes, 0))
+
+national_orgs <- cbp_national |>
+  summarize(count_orgs = sum(orgs), .by = year)
+```
+
+For the denominator, we add up the county populations that the county metric uses. The Census Bureau's state and national population estimates are the sums of its county estimates, so this gives the official totals without another download.
+
+```{r}
+#| label: state-national-population
+state_pop <- pop |>
+  summarize(population = sum(population), .by = c(year, state))
+
+national_pop <- pop |>
+  summarize(population = sum(population), .by = year)
+
+# 50 states and DC in every year, and no missing populations
+stopifnot(all(count(state_pop, year)$n == 51))
+stopifnot(!anyNA(state_pop$population))
+```
+
+## Compare the counts across geographies
+
+**Check:** Do the states add up to the nation? They should match exactly before 2017. From 2017 on, the states can only fall short, and only by the associations hidden in unpublished state cells.
+
+```{r}
+#| label: check-states-sum-to-nation
+state_national_gap <- state_orgs |>
+  summarize(
+    state_sum = sum(count_orgs),
+    max_hidden_orgs = sum(max_hidden_orgs),
+    .by = year
+  ) |>
+  left_join(national_orgs, by = "year") |>
+  mutate(gap = count_orgs - state_sum)
+
+state_national_gap
+
+stopifnot(all(state_national_gap$gap >= 0))
+stopifnot(all(state_national_gap$gap <= state_national_gap$max_hidden_orgs))
+```
+
+**Check:** Do the counties add up to the state? We expect the counties to fall short from 2017 on, because many more county cells are too small to be published. The counties should never add up to more than the state.
+
+```{r}
+#| label: check-counties-sum-to-state
+county_state_gap <- cbp_county |>
+  summarize(county_sum = sum(count_orgs), .by = c(year, state)) |>
+  right_join(state_orgs, by = c("year", "state")) |>
+  mutate(
+    gap = count_orgs - county_sum,
+    share_gap = gap / count_orgs
+  )
+
+county_state_gap |>
+  summarize(
+    county_sum = sum(county_sum),
+    state_sum = sum(count_orgs),
+    largest_share_gap = max(share_gap),
+    .by = year
+  ) |>
+  mutate(share_gap = 1 - county_sum / state_sum) |>
+  arrange(year)
+
+stopifnot(all(county_state_gap$gap >= 0))
+```
+
+## Create the metric and the quality flag
+
+We use the same formula and rounding as the county metric.
+
+The county quality flag is `1` whenever the metric isn't missing. We keep that rule because the state and national counts are nearly complete. The check below shows the most that unpublished cells could lower any state's count.
+
+```{r}
+#| label: check-hidden-orgs
+state_orgs |>
+  mutate(max_share_hidden = max_hidden_orgs / count_orgs) |>
+  slice_max(max_share_hidden, n = 10)
+```
+
+```{r}
+#| label: create-state-national-metric
+calculate_metric <- function(data) {
+  data |>
+    mutate(
+      count_membership_associations_per_10k =
+        round(count_orgs / (population / 1e4), digits = 1),
+      count_membership_associations_per_10k_quality =
+        if_else(is.na(count_membership_associations_per_10k), NA_real_, 1)
+    )
+}
+
+# The population data go on the left so a state without CBP data would show up as missing
+state_associations <- state_pop |>
+  left_join(state_orgs, by = c("year", "state")) |>
+  calculate_metric() |>
+  select(year, state, starts_with("count_membership_associations_per_10k")) |>
+  arrange(year, state)
+
+national_associations <- national_pop |>
+  left_join(national_orgs, by = "year") |>
+  calculate_metric() |>
+  select(year, starts_with("count_membership_associations_per_10k")) |>
+  arrange(year)
+
+stopifnot(!anyNA(state_associations), !anyNA(national_associations))
+stopifnot(all(count(state_associations, year)$n == 51))
+stopifnot(all(count(national_associations, year)$n == 1))
+```
+
+## Visualize the state and national metric
+
+The national value should sit inside the range of the states. Unlike the average of the county values above, it shouldn't jump in 2017, because the 2017 change in the CBP mostly affects small counties.
+
+```{r}
+#| label: plot-state-national
+ggplot(state_associations, aes(x = factor(year), y = count_membership_associations_per_10k)) +
+  geom_boxplot() +
+  geom_point(data = national_associations, color = "red", size = 2) +
+  labs(
+    title = "Membership associations per 10k: states (boxes) and the nation (red)",
+    x = "Year", y = "Membership Associations per 10k"
+  ) +
+  theme_minimal()
+
+# States with the lowest and highest values in the latest year
+state_associations |>
+  filter(year == max(year)) |>
+  arrange(count_membership_associations_per_10k) |>
+  slice(c(1:3, (n() - 2):n()))
+```
+
+## Run final tests and save the files
+
+```{r}
+#| label: evaluate-state-national
+evaluate_final_data(
+  here("99a_final-evaluation", "evaluation_form_social_cap1_overall_state.csv"),
+  state_associations,
+  "state",
+  subgroups = FALSE,
+  confidence_intervals = FALSE
+)
+
+evaluate_final_data(
+  here("99a_final-evaluation", "evaluation_form_social_cap1_overall_national.csv"),
+  national_associations,
+  "national",
+  subgroups = FALSE,
+  confidence_intervals = FALSE
+)
+```
+
+The file names follow the county file, with `state` or `national` in place of `county`.
+
+```{r}
+#| label: save-state-national
+write_csv(state_associations, here("15_social-capital/final/social_associations_all_state.csv"))
+write_csv(national_associations, here("15_social-capital/final/social_associations_all_national.csv"))
+```
