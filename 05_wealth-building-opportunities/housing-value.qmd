@@ -100,6 +100,10 @@ Where:
 - **Pre-2022:** Uses 2012 PUMA to 2014 county boundaries
 - **2022+:** Uses 2020 PUMA to 2020 county boundaries (reflects 2020 Census updates)
 
+State and national shares are calculated directly from household microdata
+using the original household weights, without a geographic crosswalk. Puerto
+Rico is excluded from both.
+
 ### Race/Ethnicity Categories
 
 IPUMS detailed categories collapsed into four groups:
@@ -152,7 +156,8 @@ years <- 2014:2024
 
 if(length(fs::dir_ls(here::here("05_wealth-building-opportunities", "data"), glob = "*.xml")) == 0){
   
-  usa_ext_def <- define_extract_usa(
+  usa_ext_def <- define_extract_micro(
+  collection = "usa",
   description = "ACS 1 Year 2014-2024",
   samples = paste0("us", years, "a"),
   variables = acs_vars
@@ -193,7 +198,7 @@ the first person sampled in the household.
 # the previous chunk is called. In my case it is, "usa_00018.xml" but that will
 # be different for you.
 # **ACTION REQUIRED:** Update this filename to match your downloaded .xml file
-microdata <- "usa_00337.xml"
+microdata <- "usa_00239.xml"
 
 acs1yr_raw <-
   read_ipums_micro(here(glue("05_wealth-building-opportunities/data/{microdata}"))) |>
@@ -619,6 +624,35 @@ summary(share_households_place_subgroup)
 
 :::
 
+### State and National
+
+Calculate household shares directly from the cleaned ACS data, both overall and
+within each age subgroup.
+
+```{r}
+#| label: share-of-households-by-race-ethnicity-state-national
+
+households_state_national <- acs1yr |>
+  filter(state != "72")
+
+household_shares_direct <- function(data, ...) {
+  data |>
+    summarise(
+      household = sum(hhwt),
+      .by = c(year, race_ethnicity, ...)
+    ) |>
+    mutate(
+      share_households = household / sum(household),
+      .by = c(year, ...)
+    )
+}
+
+share_households_state <- household_shares_direct(households_state_national, state)
+share_households_state_subgroup <- household_shares_direct(households_state_national, state, subgroup)
+share_households_national <- household_shares_direct(households_state_national)
+share_households_national_subgroup <- household_shares_direct(households_state_national, subgroup)
+```
+
 ### Housing Value Share
 
 We keep observations for homeowners only in order to calculate the housing value share. I.e., the total aggregated
@@ -647,9 +681,38 @@ house_value_place_subgroup <- house_value_by_race(households_place, place, subgr
 house_value_place <- house_value_by_race(households_place, place)
 ```
 
+For states and the nation, calculate housing value shares directly from the
+same unadjusted household weights. The unweighted homeowner count is retained
+for subsequent quality assessment.
+
+```{r}
+#| label: house-value-shares-state-national
+
+house_value_shares_direct <- function(data, ...) {
+  data |>
+    mutate(ownership = as_factor(ownership)) |>
+    filter(ownership == "Owned or being bought (loan)") |>
+    summarise(
+      house_value = sum(valueh * hhwt),
+      home_owners = n(),
+      .by = c(year, race_ethnicity, ...)
+    ) |>
+    mutate(
+      total_house_value = sum(house_value),
+      share_house_value = house_value / total_house_value,
+      .by = c(year, ...)
+    )
+}
+
+house_value_state <- house_value_shares_direct(households_state_national, state)
+house_value_state_subgroup <- house_value_shares_direct(households_state_national, state, subgroup)
+house_value_national <- house_value_shares_direct(households_state_national)
+house_value_national_subgroup <- house_value_shares_direct(households_state_national, subgroup)
+```
+
 ### Data Quality Flags
 
-The metrics for the ACS indices are based on:
+For counties and places, the quality flags are based on:
 
   - (1) sample size of each race and ethnic household at the county/place and
   - (2) the number of observations that comes from the specific county/place
@@ -684,6 +747,27 @@ construct_quality_flag <- function(x, y) {
     .default = NA_integer_
   )
 }
+```
+
+For state and national estimates, no geographic allocation is needed. A
+racial/ethnic group's estimate receives a quality flag of `1` when it has more
+than 30 sampled homeowners in the year, geography, and age subgroup, where
+applicable. Otherwise its quality flag and ratio are suppressed.
+
+```{r}
+#| label: add-quality-check-flags-state-national
+
+add_direct_quality_flag <- function(data) {
+  data |>
+    mutate(
+      ratio_house_value_households_quality = if_else(home_owners > 30, 1L, NA_integer_)
+    )
+}
+
+house_value_state <- add_direct_quality_flag(house_value_state)
+house_value_state_subgroup <- add_direct_quality_flag(house_value_state_subgroup)
+house_value_national <- add_direct_quality_flag(house_value_national)
+house_value_national_subgroup <- add_direct_quality_flag(house_value_national_subgroup)
 ```
 
 Now, we implement the data quality flags explained above 
@@ -974,6 +1058,43 @@ ratio_house_value_households_place_subgroup <-
   reshape_to_wide(place, subgroup)
 ```
 
+State and national ratios use the same formatting as county and place ratios.
+Groups with no sampled homeowners or at most 30 are suppressed. Ratios are also
+missing when either underlying share is not finite.
+
+```{r}
+#| label: calculate-metric-state-national
+
+ratio_house_value_households_direct <- function(households_data, house_value_data, group_vars = character()) {
+  households_data |>
+    left_join(house_value_data,
+      by = c("year", group_vars, "race_ethnicity")
+    ) |>
+    mutate(
+      ratio_house_value_households = if_else(
+        !is.na(ratio_house_value_households_quality) &
+          is.finite(share_house_value) & is.finite(share_households),
+        construct_ratio(share_house_value, share_households),
+        NA_character_
+      ),
+      .by = all_of(c("race_ethnicity", setdiff(group_vars, "state")))
+    )
+}
+
+ratio_house_value_households_state <- ratio_house_value_households_direct(
+  share_households_state, house_value_state, "state"
+)
+ratio_house_value_households_state_subgroup <- ratio_house_value_households_direct(
+  share_households_state_subgroup, house_value_state_subgroup, c("state", "subgroup")
+)
+ratio_house_value_households_national <- ratio_house_value_households_direct(
+  share_households_national, house_value_national
+)
+ratio_house_value_households_national_subgroup <- ratio_house_value_households_direct(
+  share_households_national_subgroup, house_value_national_subgroup, "subgroup"
+)
+```
+
 **Check:** Are there 3,143 counties and 486 places in the final output?
 
 Our metric county data has 3,143 counties as expected for all years prior to
@@ -1056,10 +1177,10 @@ skimr::skim(ratio_house_value_households_place_subgroup)
 | Variable | Type | Description | Range/Values |
 |----------|------|-------------|-------------|
 | `year` | Integer | ACS survey year | 2014-2024 (excl 2020) |
-| `state` | Character | State FIPS code (2-digit) | 01-56 |
+| `state` | Character | State FIPS code (2-digit); absent from national files | 01-56 |
 | `county` / `place` | Character | County (3-digit) or Place (5-digit) FIPS | Varies |
 | `ratio_[group]_house_value_households` | Character | Ratio formatted as "X.XXX:X.XXX" | e.g., "0.5:1.0" |
-| `ratio_[group]_house_value_households_quality` | Integer | Data quality flag (1-3) | 1=best, 3=poor, NA=suppressed |
+| `ratio_[group]_house_value_households_quality` | Integer | Data quality flag | County/place: 1-3; state/national: 1 or NA |
 | `subgroup_type` | Character | Type of subgroup (only in subgroup files) | "age" |
 | `subgroup` | Character | Subgroup category | "All", "Age 45 and Over", "Under Age 45" |
 
@@ -1078,7 +1199,7 @@ skimr::skim(ratio_house_value_households_place_subgroup)
 | `sum_products` | Proportion of data from target geography | Crosswalk calculation |
 | `population` | Population count in geography | Crosswalk files |
 | `valueh` | Owner-occupied home value | IPUMS ACS (VALUEH) |
-| `hhwt` | Household weight (adjusted by afact) | IPUMS ACS (HHWT, modified) |
+| `hhwt` | Household weight (adjusted by afact for county/place only) | IPUMS ACS (HHWT) |
 | `ownership` | Homeownership status | IPUMS ACS (OWNERSHP) |
 | `share_households` | Group's proportion of all households | Calculated |
 | `share_house_value` | Group's proportion of total housing value | Calculated |
@@ -1097,7 +1218,7 @@ export_metric <- function(data, file_type) {
 
   pop_file <-
     read_csv(here::here("geographic-crosswalks", "data", paste0(geo_var, "-populations.csv"))) |>
-    filter(year != 2020)
+    filter(year %in% unique(data$year))
   data <- data |> right_join(pop_file, by = c("year", "state", geo_var))
 
 
@@ -1151,7 +1272,7 @@ export_metric <- function(data, file_type) {
   output_path <- here(glue("05_wealth-building-opportunities/final/households_house_value_race_ethnicity_{file_type}_{geography}.csv"))
 
   data |>
-    select(-c(population, state_name, rlang::sym(paste0(geo_var, "_name")))) |>
+    select(-c(population, state_name, in_universe, rlang::sym(paste0(geo_var, "_name")))) |>
     write_csv(file = output_path)
 }
 
@@ -1161,6 +1282,54 @@ export_metric(ratio_house_value_households_county_subgroup, file_type = "subgrou
 
 export_metric(ratio_house_value_households_place, file_type = "all")
 export_metric(ratio_house_value_households_place_subgroup, file_type = "subgroup")
+```
+
+The state and national exports use the same metric columns as the county and
+place files. National files have no state identifier.
+
+```{r}
+#| label: export-state-national
+
+reshape_direct_to_wide <- function(data, group_vars = character()) {
+  id_cols <- c("year", group_vars)
+  race_groups <- c("black_nh", "hispanic", "other_nh", "white_nh")
+  metric_cols <- unlist(lapply(race_groups, function(group) {
+    paste0("ratio_", group, "_house_value_households", c("", "_quality"))
+  }))
+
+  data |>
+    mutate(race_ethnicity = factor(race_ethnicity, levels = race_groups)) |>
+    pivot_wider(
+      id_cols = all_of(id_cols),
+      names_from = race_ethnicity,
+      values_from = c(ratio_house_value_households, ratio_house_value_households_quality),
+      names_glue = "ratio_{race_ethnicity}_{.value}",
+      names_expand = TRUE
+    ) |>
+    rename_with(~ str_replace(.x, "_ratio_", "_"), -all_of(id_cols)) |>
+    select(all_of(c(id_cols, metric_cols))) |>
+    arrange(across(all_of(id_cols)))
+}
+
+export_direct_metric <- function(all_data, subgroup_data, geography) {
+  stopifnot(geography %in% c("state", "national"))
+  geo_cols <- if (geography == "state") "state" else character()
+
+  all_wide <- reshape_direct_to_wide(all_data, geo_cols)
+  subgroup_wide <- reshape_direct_to_wide(subgroup_data, c(geo_cols, "subgroup")) |>
+    mutate(subgroup_type = "age") |>
+    bind_rows(all_wide |> mutate(subgroup_type = "age", subgroup = "All")) |>
+    mutate(subgroup = factor(subgroup, levels = c("All", "Age 45 and Over", "Under Age 45"))) |>
+    select(all_of(c("year", geo_cols)), subgroup_type, subgroup, everything()) |>
+    arrange(across(all_of(c("year", geo_cols, "subgroup_type", "subgroup"))))
+
+  output_dir <- here("05_wealth-building-opportunities", "final")
+  write_csv(all_wide, file.path(output_dir, paste0("households_house_value_race_ethnicity_all_", geography, ".csv")))
+  write_csv(subgroup_wide, file.path(output_dir, paste0("households_house_value_race_ethnicity_subgroup_", geography, ".csv")))
+}
+
+export_direct_metric(ratio_house_value_households_state, ratio_house_value_households_state_subgroup, "state")
+export_direct_metric(ratio_house_value_households_national, ratio_house_value_households_national_subgroup, "national")
 ```
 
 Check that final files have the expected number of observations per year
@@ -1241,7 +1410,8 @@ assertthat::assert_that(
 ```{r}
 place_all <- read_csv(here::here("05_wealth-building-opportunities", "final", "households_house_value_race_ethnicity_all_city.csv"))
 
-place_file <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) |> filter(year != 2020)
+place_file <- read_csv(here::here("geographic-crosswalks", "data", "place-populations.csv")) |>
+  filter(year %in% unique(place_all$year))
 place_all |> count(year)
 place_file |> count(year)
 
@@ -1262,21 +1432,33 @@ place_file |> as.data.frame() |>  count(year)
 All files saved to `05_wealth-building-opportunities/final/`:
 
 1. **`households_house_value_race_ethnicity_all_county.csv`**
-   - Rows: ~3,143-3,144 counties × 11 years = ~34,575 rows
+   - Rows: ~3,143-3,144 counties × 10 years = ~31,430 rows
    - All racial/ethnic groups, no age subgroups
    - 8 metric columns (4 groups × 2 columns: ratio + quality)
 
 2. **`households_house_value_race_ethnicity_subgroup_county.csv`**
-   - Rows: ~3,143 counties × 11 years × 3 age categories = ~103,725 rows
+   - Rows: ~3,143 counties × 10 years × 3 age categories = ~94,290 rows
    - Includes "All", "Age 45 and Over", "Under Age 45"
    - Additional columns: `subgroup_type`, `subgroup`
 
 3. **`households_house_value_race_ethnicity_all_city.csv`**
-   - Rows: 486 places × 11 years = ~5,346 rows
+   - Rows: 486 places × 10 years = ~4,860 rows
    - Largest 486 U.S. places
 
 4. **`households_house_value_race_ethnicity_subgroup_city.csv`**
-   - Rows: 486 places × 11 years × 3 age categories = ~16,038 rows
+   - Rows: 486 places × 10 years × 3 age categories = ~14,580 rows
+
+5. **`households_house_value_race_ethnicity_all_state.csv`**
+   - One row per state and year, including DC and excluding Puerto Rico
+
+6. **`households_house_value_race_ethnicity_all_national.csv`**
+   - One row per year for the United States, excluding Puerto Rico
+
+7. **`households_house_value_race_ethnicity_subgroup_state.csv`**
+   - State estimates for "All", "Age 45 and Over", and "Under Age 45"
+
+8. **`households_house_value_race_ethnicity_subgroup_national.csv`**
+   - National estimates for the same three age categories
 
 ### Column Structure
 
@@ -1315,7 +1497,7 @@ evaluate_final_data(
 )
 
 evaluate_final_data(
-  exp_form_path = "99a_final-evaluation/evaluation_form_house_value_age_county.csv",
+  exp_form_path = "99a_final-evaluation/evaluation_form_house_value_age_place.csv",
   data = final_place_data_subgroups, geography = "place",
   subgroups = TRUE, confidence_intervals = FALSE
 )
@@ -1329,11 +1511,11 @@ Complete workflow for reference:
 2. **Clean Microdata** → Filter to households, handle missing values, format FIPS codes
 3. **Recode Demographics** → Collapse race/ethnicity into 4 groups, create age subgroups
 4. **Geographic Crosswalk** → Merge PUMA-to-county and PUMA-to-place mappings with allocation factors
-5. **Adjust Weights** → Multiply household weights by `afact` to distribute across geographies
+5. **Adjust Weights** → Multiply household weights by `afact` for counties/places; use original weights for states and the nation
 6. **Calculate Household Shares** → Sum weighted households by race/ethnicity and geography
 7. **Calculate Housing Value Shares** → Sum housing values for homeowners only by group
-8. **Apply Quality Flags** → Assess data quality based on population and geographic precision
-9. **Compute Ratios** → Divide housing value share by household share for each group
+8. **Apply Quality Flags** → Assess county/place geographic precision and state/national homeowner sample sizes
+9. **Format Ratios** → Express housing value and household shares as a colon-separated pair for each group
 10. **Format Output** → Reshape to wide format with separate columns per racial/ethnic group
 11. **Add Missing Geographies** → Right join with population files to include all counties/places (with NAs)
 12. **Validate and Export** → Run quality checks, export final CSVs to `final/` directory
