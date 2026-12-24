@@ -1,0 +1,452 @@
+---
+title: "Debt in Collections State- and National-Level Shares"
+author: "Manuel Alcalá Kovalski"
+date: today
+format:
+  html:
+    toc: true
+    toc_float: true
+    embed-resources: true
+    code-fold: show
+execute: 
+  warning: false
+editor_options: 
+  chunk_output_type: console
+---
+
+## Overview
+
+This document processes state- and national-level debt in collections data from the 
+Urban Institute's **Debt in America** project for years 2022, 2023, 2025, and 2026. 
+The processed data is used for the Upward Mobility Metrics Dashboard.
+
+**Data Source**: [Debt in America Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2026)
+
+**Key Methodology Changes Across Years:**
+
+- **2022**: 60% threshold for racial communities, 2% sample, overall debt only
+- **2023**: 50% threshold (not comparable to 2022 for racial subgroups), 4% sample,
+overall
+- **2025**: Same as 2023 methodology
+- **2026**: Same as 2023 methodology (credit bureau data from August 2026)
+
+
+**Important Notes:**
+
+- **2018 Data**: The legacy 2018 debt in collections data are only available at the
+county level, so the state and national files start in 2022
+- **2025 and 2026 Data**: The 2025 Debt in America files are no longer available
+online, so the raw 2025 and 2026 files are read from local copies saved in
+`04_financial-security/raw/` (see [Raw Data Setup](#raw-data-setup) below)
+- **Medical Debt Reporting**: Starting in 2022, the three nationwide 
+credit-reporting companies made significant changes to medical debt reporting.
+These changes reduced the share of people with medical debt in collections
+*reported on their credit records* but not necessarily the share of people 
+with *actual* medical debt in collections. Because of this we removed the medical debt metric in 2026.
+
+For more details, see the [Technical Appendix](https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2026/11/09/Debt%20in%20America%20Technical%20Appendix%202026.pdf)
+
+## Raw Data Setup
+
+The raw 2025 and 2026 Debt in America files are not stored in this repository
+(`raw/` is listed in `.gitignore`). Before running this document, download
+them from Box and save them locally:
+
+1. In Box, go to `Data/UMI Raw Data/Metrics_2026_round/04_financial-security/`.
+Contact the Upward Mobility data team if you don't have access.
+2. Download the `August 2025` and `November 2026` folders (select each folder
+and choose **Download**). Unzip them if Box downloads them as `.zip` files.
+3. In your local copy of this repository, create the folder
+`04_financial-security/raw/` if it does not already exist.
+4. Move both folders into `04_financial-security/raw/`, keeping the original
+folder and file names. The result should look like this:
+
+    ```
+    04_financial-security/
+    └── raw/
+        ├── August 2025/
+        │   ├── Debt in America National-Level Overall Debt.xlsx
+        │   ├── Debt in America State-Level Overall Debt.xlsx
+        │   └── ...
+        └── November 2026/
+            ├── Debt in America National-Level Overall Debt.xlsx
+            ├── Debt in America State-Level Overall Debt.xlsx
+            └── ...
+    ```
+
+Only `Debt in America State-Level Overall Debt.xlsx` and
+`Debt in America National-Level Overall Debt.xlsx` from each folder are used
+below. The setup chunk stops with an error if any of these files are missing.
+
+### Adding a New Year of Data
+
+Each new Debt in America release is saved in its own folder named after the
+month and year the data were released (for example, `November 2027`). To add a
+new year:
+
+1. **Archive the release on Box.** Download the county-, state-, and
+national-level files and the Technical Appendix from the
+[Urban Data Catalog](https://datacatalog.urban.org/) and save them on Box in a
+new `Month Year` folder under the current round, for example
+`Data/UMI Raw Data/Metrics_2027_round/04_financial-security/November 2027`.
+Keep copies of earlier releases on Box. Older files are often removed from the
+Urban Data Catalog after a new release.
+2. **Save the folder locally.** Download the new `Month Year` folder into
+`04_financial-security/raw/`, alongside the existing folders. Keep all of
+the earlier folders, because the earlier years are still built from them.
+3. **Update this document:**
+    - Add `"Month Year"` to the folder names in `raw_files` in the setup chunk.
+    - Copy the most recent year's data section (for example, `data-2026`),
+    and change the section title, chunk label, folder name, `year`, and object name.
+    - Add the new object to `bind_rows()` in the `combine-years` chunk.
+    - Update the years, methodology notes, Data Source link, Technical Appendix
+    link, and test date in the text.
+4. **Check the column names.** `process_debt_data()` expects the
+`Share with any debt in collections, ...` columns used in the 2023–2026 files.
+If the new file uses different column names, update the `rename()` step in
+`process_debt_data()`.
+5. **Update the evaluation forms.** Add the new year to the "All Years" field in
+the four `99a_final-evaluation/evaluation_form_overall_debt_coll_*_state.csv`
+and `99a_final-evaluation/evaluation_form_overall_debt_coll_*_national.csv` files.
+6. Render this document and confirm that all four final data tests pass.
+
+```{r setup}
+library(tidyverse)
+library(readxl)
+library(glue)
+library(here)
+
+# Set output path
+output_path <- here("04_financial-security/final")
+
+# Geographic levels processed in this document
+geographies <- c("state", "national")
+
+# Local copies of raw Debt in America files (see Raw Data Setup)
+raw_path <- here("04_financial-security/raw")
+
+raw_files <- file.path(
+  raw_path,
+  rep(c("August 2025", "November 2026"), each = 2),
+  c("Debt in America State-Level Overall Debt.xlsx",
+    "Debt in America National-Level Overall Debt.xlsx")
+)
+missing_files <- raw_files[!file.exists(raw_files)]
+if (length(missing_files) > 0) {
+  stop(glue(
+    "Raw data file(s) not found:\n{paste(missing_files, collapse = '\n')}\n",
+    "See the 'Raw Data Setup' section of this document."
+  ))
+}
+```
+
+## Helper Function
+
+This function handles the shared transformation logic used across all years.
+It is adapted from `county-debt-coll-shares.qmd`; only the geography columns differ.
+State files are identified by `state` (two-digit state FIPS code) and national
+files by `geography` (always `"USA"`).
+
+```{r helper-function}
+#' Process debt collections data
+#' 
+#' Transforms raw debt data into standardized long format with subgroups
+#' 
+#' @param df Raw dataframe from Excel import
+#' @param year Numeric year for the data
+#' @param category Debt category ("overall" or "medical")
+#' @param geography Geographic level ("state" or "national")
+process_debt_data <- function(df, year, category, geography) {
+  geo_col <- if (geography == "state") "state" else "geography"
+  
+  df |>
+    # Extract state FIPS codes or label the national row
+    mutate(
+      !!geo_col := if (geography == "state") {
+        str_pad(
+          as.character(
+            if ("State FIPS" %in% names(df)) `State FIPS`
+            else if ("fips" %in% names(df)) fips
+            else stop("No FIPS column found")
+          ),
+          # Preserve leading zeros
+          width = 2, pad = "0"
+        )
+      } else {
+        "USA"
+      }
+    ) |>
+   # Rename debt collection share columns (names vary by year and category)
+    (\(data) {
+      if (year == 2022) {
+        rename(data,
+          share_debt_coll_all = `Share with Any Debt in Collections, All`,
+          share_debt_coll_majnonwhite = `Share with Any Debt in Collections, Communities of Color`,
+          share_debt_coll_majwhite = `Share with Any Debt in Collections, Majority White Communities`
+        )
+      } else if (year >= 2023 && category == "overall") {
+        rename(data,
+          share_debt_coll_all = `Share with any debt in collections, All`,
+          share_debt_coll_majnonwhite = `Share with any debt in collections, Comm of color`,
+          share_debt_coll_majwhite = `Share with any debt in collections, White comm`
+        )
+      } else if (year >= 2023 && category == "medical") {
+        rename(data,
+          share_debt_coll_all = `Share with medical debt in collections, All`,
+          share_debt_coll_majnonwhite = `Share with medical debt in collections, Comm of color`,
+          share_debt_coll_majwhite = `Share with medical debt in collections, White comm`
+        )
+      } else {
+        stop(glue("Unsupported year/category combination: {year}/{category}"))
+      }
+    })() |>
+    select(all_of(geo_col), starts_with("share_debt_coll")) |>
+    # Reshape to long format by subgroup
+    pivot_longer(
+      cols = starts_with("share_debt_coll"),
+      names_to = "subgroup",
+      names_prefix = "share_debt_coll",
+      values_to = "share_debt_coll"
+    ) |>
+    # Standardize subgroup labels
+    mutate(
+      subgroup = case_match(
+        subgroup,
+        "_all" ~ "All",
+        "_majnonwhite" ~ "Neighborhoods of color",
+        "_majwhite" ~ "White neighborhoods",
+      ),
+      subgroup_type = "race-ethnicity",
+      subgroup_type = if_else(subgroup == "All", "all", subgroup_type),
+      # Handle missing/suppressed values
+      share_debt_coll = if_else(
+        share_debt_coll %in% c("n/a*", "n/a**", "NA"),
+        NA_character_,
+        share_debt_coll
+      ),
+      share_debt_coll = as.numeric(share_debt_coll),
+      # Create data quality field
+      share_debt_coll_quality = if_else(
+        is.na(share_debt_coll), 
+        NA_character_,
+        "1"
+      ),
+      year = year,
+      category = category
+    ) |>
+    # Reorder columns and sort
+    select(year, all_of(geo_col), subgroup_type, subgroup, 
+           share_debt_coll, share_debt_coll_quality, category) |>
+    arrange(year, .data[[geo_col]], subgroup)
+}
+```
+
+## 2022 Data (Overall Only)
+
+**Source**: Direct download from Debt in America using 2022 data released in June 2022
+
+```{r data-2022}
+# File name prefix for each geography in the 2022 release
+file_geographies_2022 <- c(state = "state", national = "usa")
+
+data_2022 <- map(geographies, \(geography) {
+  temp_file <- tempfile(fileext = ".xlsx")
+  download.file(
+    url = glue("https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2022/06/16/{file_geographies_2022[[geography]]}_dia_delinquency_%207%20Jun%202022.xlsx"),
+    destfile = temp_file,
+    mode = "wb"
+  )
+  
+  df <- read_excel(temp_file) |>
+    process_debt_data(year = 2022, category = "overall", geography = geography)
+  
+  unlink(temp_file)
+  return(df)
+}) |>
+  set_names(geographies)
+
+message("✓ Successfully processed 2022 debt collections data (overall only)")
+```
+
+## 2023 Data (Overall Only)
+
+**Source**: Direct download from Debt in America using 2023 data updated in July 2024
+
+```{r data-2023}
+# File name suffix for each geography in the 2023 release
+file_geographies_2023 <- c(state = "state", national = "usa")
+
+data_2023 <- map(geographies, \(geography) {
+  temp_file <- tempfile(fileext = ".xlsx")
+  download.file(
+    url = glue("https://urban-data-catalog.s3.amazonaws.com/drupal-root-live/2024/09/dia_lbls_all_overall_{file_geographies_2023[[geography]]}_2023_1Jul2024.xlsx"),
+    destfile = temp_file,
+    mode = "wb"
+  )
+  
+  df <- read_excel(temp_file) |>
+    process_debt_data(year = 2023, category = "overall", geography = geography)
+  
+  unlink(temp_file)
+  return(df)
+}) |>
+  set_names(geographies)
+
+message("✓ Successfully processed 2023 debt collections data (overall only)")
+```
+
+
+## 2025 Data (Overall Only)
+
+**Source**: Debt in America (credit bureau data from August 2025, released 
+November 2025). These files are no longer available on the Urban Data Catalog, 
+so we read the local copies saved in `raw/August 2025`.
+
+```{r data-2025}
+# File name label for each geography in the 2025 and later releases
+file_geographies <- c(state = "State", national = "National")
+
+data_2025 <- map(geographies, \(geography) {
+  read_excel(file.path(
+    raw_path, "August 2025",
+    glue("Debt in America {file_geographies[[geography]]}-Level Overall Debt.xlsx")
+  )) |>
+    process_debt_data(year = 2025, category = "overall", geography = geography)
+}) |>
+  set_names(geographies)
+
+message("✓ Successfully processed 2025 debt collections data (overall only)")
+```
+
+## 2026 Data (Overall Only)
+
+**Source**: Debt in America (credit bureau data from August 2026, released 
+November 2026), read from the local copies saved in `raw/November 2026`. The same files are 
+also available from the [Debt in America 2026 Data Catalog](https://datacatalog.urban.org/dataset/debt-america-2026).
+
+```{r data-2026}
+data_2026 <- map(geographies, \(geography) {
+  read_excel(file.path(
+    raw_path, "November 2026",
+    glue("Debt in America {file_geographies[[geography]]}-Level Overall Debt.xlsx")
+  )) |>
+    process_debt_data(year = 2026, category = "overall", geography = geography)
+}) |>
+  set_names(geographies)
+
+message("✓ Successfully processed 2026 debt collections data (overall only)")
+```
+
+## Create Multi-Year Files
+
+```{r combine-years}
+walk(geographies, \(geography) {
+  geo_col <- if (geography == "state") "state" else "geography"
+  
+  # Combine all overall debt data across years
+  debt_overall <- bind_rows(
+    data_2022[[geography]],
+    data_2023[[geography]],
+    data_2025[[geography]],
+    data_2026[[geography]]
+  ) |>
+    select(-category)
+  
+  # Export combined race-ethnicity files
+  debt_overall |>
+    write_csv(here(output_path, glue("metrics_overall_debt_coll_race_ethnicity_{geography}.csv")))
+  
+  # Export combined "Overall" files
+  debt_overall |>
+    filter(subgroup == "All") |>
+    select(year, all_of(geo_col), share_debt_coll, share_debt_coll_quality) |>
+    write_csv(here(output_path, glue("metrics_overall_debt_coll_all_{geography}.csv")))
+})
+
+message("✓ Successfully created combined multi-year datasets")
+```
+
+# Final Data Test Function
+
+The data team for the Mobility Metrics project has created a function that tests baseline requirements for the structure and content of data produced for each metric. This function relies in part on information provided in a metric-specific final data expectations form, which have been filled out prior to final approval by their technical reviewer. 
+
+These evaluation forms are saved in `99a_final-evaluation`
+
+
+Detail:
+
+ - *Metric: Debt in Collections* 
+ - *Tester: Manuel Alcalá Kovalski*
+ - *Test date: December 2026*
+
+# Run Test
+
+Put the data through the final evaluation test.
+
+## Read Function
+
+The first step is to source the function `evaluate_final_data.R`. 
+
+```{r}
+source(here::here("functions", "testing", "evaluate_final_data.R"))
+```
+
+
+## Read Final Data
+
+This file tests the final data for the debt in collections metric. There are four final files to be tested:
+
+ - `04_financial-security/final/metrics_overall_debt_coll_all_state.csv`
+ - `04_financial-security/final/metrics_overall_debt_coll_race_ethnicity_state.csv`
+ - `04_financial-security/final/metrics_overall_debt_coll_all_national.csv`
+ - `04_financial-security/final/metrics_overall_debt_coll_race_ethnicity_national.csv`
+
+Read these final files in.
+
+```{r}
+final_data_state_overall_race <- read_csv(here("04_financial-security/final/metrics_overall_debt_coll_race_ethnicity_state.csv"), show_col_types = FALSE)
+
+final_data_overall_state <- read_csv(here("04_financial-security/final/metrics_overall_debt_coll_all_state.csv"), 
+                                   show_col_types = FALSE)
+
+final_data_national_overall_race <- read_csv(here("04_financial-security/final/metrics_overall_debt_coll_race_ethnicity_national.csv"), show_col_types = FALSE)
+
+final_data_overall_national <- read_csv(here("04_financial-security/final/metrics_overall_debt_coll_all_national.csv"), 
+                                   show_col_types = FALSE)
+```
+
+## Run Evaluation Test
+
+Enter the information into the `evaluate_final_data` function. 
+
+In order to run the function, we fill out the relevant arguments. The debt in collections data does not have subgroups or confidence intervals.
+
+State overall data.
+```{r}
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_overall_debt_coll_all_state.csv",
+                data = final_data_overall_state,  geography = "state",
+                subgroups = FALSE, confidence_intervals = FALSE)
+```
+
+State race data.
+```{r}
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_overall_debt_coll_race_ethnicity_state.csv",
+                data = final_data_state_overall_race,  geography = "state",
+                subgroups = TRUE, confidence_intervals = FALSE)
+```
+
+National overall data.
+```{r}
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_overall_debt_coll_all_national.csv",
+                data = final_data_overall_national,  geography = "national",
+                subgroups = FALSE, confidence_intervals = FALSE)
+```
+
+National race data.
+```{r}
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_overall_debt_coll_race_ethnicity_national.csv",
+                data = final_data_national_overall_race,  geography = "national",
+                subgroups = TRUE, confidence_intervals = FALSE)
+```
+
+Confirmation of passage.
