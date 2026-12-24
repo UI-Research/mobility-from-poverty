@@ -30,7 +30,8 @@
     
     #If extract does not exist, create the extract using the IPUMS API
     usa_ext_umf <-
-      define_extract_usa(
+      define_extract_micro(
+        collection = "usa",
         description = extract_description,
         samples = c(survey),
         variables = c(
