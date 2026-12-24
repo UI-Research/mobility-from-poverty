@@ -7,7 +7,8 @@
 # Inputs:
 #   exp_form_path (str): the file path (including csv name) to the expectation form for this data file
 #   data (str): the data that is staged to be read out as the final file
-#   geography (str): either "place" or "county" depending on the level of data being tested
+#   geography (str): "place", "county", "state", or "national" depending on the level of data being tested
+#     (national files use a "geography" column with the value "USA" instead of FIPS codes)
 #   subgroups (logical): a true or false value indicating if the final file has subgroups
 #   confidence_intervals  (logical): a true or false value indicating if the final file has confidence intervals
 # Returns:
@@ -32,8 +33,8 @@ exp_form_variables <- exp_form %>%
   mutate(quality_title = ifelse(quality_variables_available_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "quality"), NA_character_),
          ci_low_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "lb"), NA_character_),
          ci_high_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "ub"), NA_character_),
-         metric_geography = geography,
-         state = "state", 
+         metric_geography = if (geography == "national") "geography" else geography,
+         state = if (geography == "national") NA_character_ else "state", 
          year = "year",
          subgroup = "subgroup",
          subgroup_type = "subgroup_type"
@@ -68,17 +69,29 @@ expected_subgroups <- exp_form %>%
     as.numeric()
 
 # check that the file has the necessary columns
-# check that the first few columns are year, state
+# check that the first few columns are year, then the geography columns
 data_names <- names(data)
 
 stopifnot(data_names[1] == "year")
-stopifnot(data_names[2] == "state")
-stopifnot(data_names[3] == "county" | data_names[3] == "place")
+
+if (geography %in% c("county", "place")) {
+  stopifnot(data_names[2] == "state")
+  stopifnot(data_names[3] == "county" | data_names[3] == "place")
+  n_geo_cols <- 2
+} else if (geography == "state") {
+  stopifnot(data_names[2] == "state")
+  n_geo_cols <- 1
+} else if (geography == "national") {
+  stopifnot(data_names[2] == "geography")
+  n_geo_cols <- 1
+} else {
+  stop("geography must be one of 'county', 'place', 'state', or 'national'")
+}
 
 if (isTRUE(subgroups)) {
   
-  stopifnot(data_names[4] == "subgroup_type")
-  stopifnot(data_names[5] == "subgroup")
+  stopifnot(data_names[n_geo_cols + 2] == "subgroup_type")
+  stopifnot(data_names[n_geo_cols + 3] == "subgroup")
   
 }
 
@@ -126,8 +139,23 @@ if (geography == "place") {
   
 }
 
+if (geography == "state") {
+  
+  data_geoid <- data |>
+    dplyr::mutate(geoid = str_pad(state, width = 2, side = "left", pad = "0"),
+                  geoid_length = stringr::str_length(geoid))
+  
+}
+
 # are there missing leading zeros?
-stopifnot(length(unique(dplyr::pull(data_geoid, geoid_length))) == 1)
+if (geography != "national") {
+  stopifnot(length(unique(dplyr::pull(data_geoid, geoid_length))) == 1)
+}
+
+# national files should only contain the USA
+if (geography == "national") {
+  stopifnot(all(data[["geography"]] == "USA"))
+}
 
 #Compare final data and exp_form variable titles
 
