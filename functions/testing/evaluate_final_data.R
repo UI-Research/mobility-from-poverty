@@ -19,35 +19,16 @@ library(tidyverse)
 evaluate_final_data <- function(exp_form_path, data, 
                             geography, subgroups = FALSE, confidence_intervals = TRUE) {
 
+if (!geography %in% c("county", "place", "state", "national")) {
+  stop("geography must be one of: county, place, state, national")
+}
+
 #Read in the data expectation form
 exp_form <- read_csv(here::here(exp_form_path),
                      skip = 2, locale=locale(encoding="latin1"),
                      show_col_types = FALSE) %>% 
   janitor::clean_names() %>% 
   filter(!is.na(metric_name_as_written_in_final_data_file), !str_detect(user_input, "Example")) 
-
-#Pull information for variable check from expectation form
-exp_form_variables <- exp_form %>% 
-  select(user_input:quality_variables_available_yes_or_no) %>% 
-  mutate(quality_title = ifelse(quality_variables_available_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "quality"), NA_character_),
-         ci_low_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "lb"), NA_character_),
-         ci_high_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "ub"), NA_character_),
-         metric_geography = geography,
-         state = "state", 
-         year = "year",
-         subgroup = "subgroup",
-         subgroup_type = "subgroup_type"
-  )
-
-#For final data with multiple values expand the form results 
-if(exp_form_variables %>% nrow() > 1) {
-  exp_form_variables <- exp_form_variables %>% 
-    pivot_wider(names_from = user_input, values_from = c("metric_name_as_written_in_final_data_file", "quality_title", "ci_low_title", "ci_high_title"))
-} else{
-  exp_form_variables <- exp_form_variables %>% 
-    select(-user_input)
-}
-
 
 #Pull subgroup list from expectation form 
 
@@ -68,19 +49,20 @@ expected_subgroups <- exp_form %>%
     as.numeric()
 
 # check that the file has the necessary columns
-# check that the first few columns are year, state
+# check geography-specific key columns
 data_names <- names(data)
-
 stopifnot(data_names[1] == "year")
-stopifnot(data_names[2] == "state")
-stopifnot(data_names[3] == "county" | data_names[3] == "place")
-
+key_columns <- switch(
+  geography,
+  county = c("year", "state", "county"),
+  place = c("year", "state", "place"),
+  state = c("year", "state"),
+  national = "year"
+)
 if (isTRUE(subgroups)) {
-  
-  stopifnot(data_names[4] == "subgroup_type")
-  stopifnot(data_names[5] == "subgroup")
-  
+  key_columns <- c(key_columns, "subgroup_type", "subgroup")
 }
+stopifnot(identical(data_names[seq_along(key_columns)], key_columns))
 
 #Check if confidence intervals and data quality NA values align
 if (isTRUE(confidence_intervals)) {
@@ -126,36 +108,32 @@ if (geography == "place") {
   
 }
 
-# are there missing leading zeros?
-stopifnot(length(unique(dplyr::pull(data_geoid, geoid_length))) == 1)
+if (geography == "state") {
+  state_length <- stringr::str_length(as.character(data$state))
+  stopifnot(all(state_length == 2), !anyNA(state_length))
+}
+
+if (geography %in% c("county", "place")) {
+  stopifnot(length(unique(dplyr::pull(data_geoid, geoid_length))) == 1)
+}
 
 #Compare final data and exp_form variable titles
 
-##Variable names
-if (isTRUE(subgroups)) {
-  exp_form_variables <- exp_form_variables %>%
-    select(-all_years_use_no_space,
-           -confidence_intervals_yes_or_no,
-           -quality_variables_available_yes_or_no) %>%
-    pivot_longer(cols = everything()) %>%
-    pull(value) %>%
-    na.omit() %>%
-    unique() %>%
-    sort()
-} else {
-  exp_form_variables <- exp_form_variables %>%
-    select(-all_years_use_no_space,
-           -confidence_intervals_yes_or_no,
-           -quality_variables_available_yes_or_no,
-           -subgroup_type, -subgroup) %>%
-    pivot_longer(cols = everything()) %>%
-    pull(value) %>%
-    na.omit() %>%
-    unique() %>%
-    sort()
-}
-
-stopifnot(all(exp_form_variables == sort(colnames(data))))
+metric_columns <- exp_form %>%
+  filter(!is.na(metric_name_as_written_in_final_data_file)) %>%
+  transmute(
+    metric = metric_name_as_written_in_final_data_file,
+    lower = if_else(confidence_intervals_yes_or_no == "Yes", paste0(metric, "_lb"), NA_character_),
+    upper = if_else(confidence_intervals_yes_or_no == "Yes", paste0(metric, "_ub"), NA_character_),
+    quality = if_else(quality_variables_available_yes_or_no == "Yes", paste0(metric, "_quality"), NA_character_)
+  ) %>%
+  pivot_longer(cols = everything(), values_to = "column") %>%
+  filter(!is.na(column)) %>%
+  pull(column) %>%
+  unique() %>%
+  sort()
+expected_columns <- sort(c(key_columns, metric_columns))
+stopifnot(identical(sort(data_names), expected_columns))
 
 ##subgroup values
 if (isTRUE(subgroups)) {

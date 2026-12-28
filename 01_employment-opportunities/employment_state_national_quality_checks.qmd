@@ -1,0 +1,299 @@
+---
+title: "Employment Opportunities: State and National Quality Checks"
+date: today
+format:
+  html:
+    toc: true
+    toc_float: true
+    embed-resources: true
+    code-fold: show
+execute:
+  warning: false
+---
+
+## Housekeeping
+
+```{r}
+library(tidyverse)
+
+final_dir <- here::here("01_employment-opportunities", "data", "final")
+years <- c(2014:2019, 2021:2024)
+
+state <- read_csv(
+  file.path(final_dir, "metrics_employment_state_all_longitudinal.csv"),
+  col_types = cols(state = col_character(), .default = col_guess())
+)
+state_race <- read_csv(
+  file.path(final_dir, "metrics_employment_state_race-ethnicity_longitudinal.csv"),
+  col_types = cols(state = col_character(), .default = col_guess())
+)
+state_gender <- read_csv(
+  file.path(final_dir, "metrics_employment_state_gender_longitudinal.csv"),
+  col_types = cols(state = col_character(), .default = col_guess())
+)
+state_disability <- read_csv(
+  file.path(final_dir, "metrics_employment_state_disability_longitudinal.csv"),
+  col_types = cols(state = col_character(), .default = col_guess())
+)
+national <- read_csv(
+  file.path(final_dir, "metrics_employment_national_all_longitudinal.csv")
+)
+race <- read_csv(
+  file.path(final_dir, "metrics_employment_national_race-ethnicity_longitudinal.csv")
+)
+gender <- read_csv(
+  file.path(final_dir, "metrics_employment_national_gender_longitudinal.csv")
+)
+disability <- read_csv(
+  file.path(final_dir, "metrics_employment_national_disability_longitudinal.csv")
+)
+county <- read_csv(
+  file.path(final_dir, "metrics_employment_county_all_longitudinal.csv"),
+  col_types = cols(state = col_character(), county = col_character(), .default = col_guess())
+)
+```
+
+## Coverage and integrity checks
+
+Check year coverage, row counts, uniqueness, estimate bounds, confidence intervals,
+and quality-grade alignment across every year.
+
+```{r}
+state_subgroups <- bind_rows(
+  state_race %>% mutate(file_group = "race-ethnicity"),
+  state_gender %>% mutate(file_group = "gender"),
+  state_disability %>% mutate(file_group = "disability")
+)
+national_subgroups <- bind_rows(
+  race %>% mutate(file_group = "race-ethnicity"),
+  gender %>% mutate(file_group = "gender"),
+  disability %>% mutate(file_group = "disability")
+)
+
+expected_national_subgroups <- tribble(
+  ~file_group, ~subgroup_type, ~subgroup,
+  "race-ethnicity", "all", "All",
+  "race-ethnicity", "race-ethnicity", "Hispanic",
+  "race-ethnicity", "race-ethnicity", "White, Non-Hispanic",
+  "race-ethnicity", "race-ethnicity", "Black, Non-Hispanic",
+  "race-ethnicity", "race-ethnicity", "Other Races and Ethnicities",
+  "gender", "all", "All",
+  "gender", "gender", "Female",
+  "gender", "gender", "Male",
+  "disability", "all", "All",
+  "disability", "disability", "With Disability",
+  "disability", "disability", "Without Disability"
+)
+expected_state_counts <- tribble(
+  ~file_group, ~rows_per_state,
+  "race-ethnicity", 5L,
+  "gender", 3L,
+  "disability", 3L
+)
+state_subgroup_coverage <- state_subgroups %>%
+  count(year, state, file_group) %>%
+  left_join(expected_state_counts, by = "file_group")
+
+stopifnot(
+  setequal(unique(state$year), years),
+  setequal(unique(national$year), years),
+  nrow(state) == 51 * length(years),
+  nrow(state_race) == 5 * 51 * length(years),
+  nrow(state_gender) == 3 * 51 * length(years),
+  nrow(state_disability) == 3 * 51 * length(years),
+  nrow(national) == length(years),
+  all(count(state, year)$n == 51),
+  all(count(state_race, year)$n == 5 * 51),
+  all(count(state_gender, year)$n == 3 * 51),
+  all(count(state_disability, year)$n == 3 * 51),
+  all(count(race, year)$n == 5),
+  all(count(gender, year)$n == 3),
+  all(count(disability, year)$n == 3),
+  nrow(anti_join(expected_national_subgroups, national_subgroups,
+                 by = c("file_group", "subgroup_type", "subgroup"))) == 0,
+  nrow(anti_join(national_subgroups, expected_national_subgroups,
+                 by = c("file_group", "subgroup_type", "subgroup"))) == 0,
+  all(state_subgroup_coverage$n == state_subgroup_coverage$rows_per_state),
+  nrow(anti_join(
+    expected_national_subgroups,
+    distinct(state_subgroups, file_group, subgroup_type, subgroup),
+    by = c("file_group", "subgroup_type", "subgroup")
+  )) == 0,
+  nrow(anti_join(
+    distinct(state_subgroups, file_group, subgroup_type, subgroup),
+    expected_national_subgroups,
+    by = c("file_group", "subgroup_type", "subgroup")
+  )) == 0,
+  nrow(distinct(state_subgroups, year, state, file_group,
+                subgroup_type, subgroup)) == nrow(state_subgroups),
+  nrow(distinct(state, year, state)) == nrow(state),
+  nrow(distinct(national, year)) == nrow(national),
+  nrow(distinct(national_subgroups, year, file_group,
+                subgroup_type, subgroup)) == nrow(national_subgroups)
+)
+
+state_all_rows <- state_subgroups %>%
+  filter(subgroup_type == "all", subgroup == "All") %>%
+  inner_join(state, by = c("year", "state"), suffix = c("_subgroup", "_overall"))
+national_all_rows <- national_subgroups %>%
+  filter(subgroup_type == "all", subgroup == "All") %>%
+  inner_join(national, by = "year", suffix = c("_subgroup", "_overall"))
+stopifnot(
+  nrow(state_all_rows) == 3 * 51 * length(years),
+  nrow(national_all_rows) == 3 * length(years),
+  all(state_all_rows$share_employed_subgroup ==
+        state_all_rows$share_employed_overall |
+        (is.na(state_all_rows$share_employed_subgroup) &
+           is.na(state_all_rows$share_employed_overall))),
+  all(national_all_rows$share_employed_subgroup ==
+        national_all_rows$share_employed_overall |
+        (is.na(national_all_rows$share_employed_subgroup) &
+           is.na(national_all_rows$share_employed_overall))),
+  all(state_all_rows$share_employed_lb_subgroup ==
+        state_all_rows$share_employed_lb_overall |
+        (is.na(state_all_rows$share_employed_lb_subgroup) &
+           is.na(state_all_rows$share_employed_lb_overall))),
+  all(national_all_rows$share_employed_lb_subgroup ==
+        national_all_rows$share_employed_lb_overall |
+        (is.na(national_all_rows$share_employed_lb_subgroup) &
+           is.na(national_all_rows$share_employed_lb_overall))),
+  all(state_all_rows$share_employed_quality_subgroup ==
+        state_all_rows$share_employed_quality_overall |
+        (is.na(state_all_rows$share_employed_quality_subgroup) &
+           is.na(state_all_rows$share_employed_quality_overall))),
+  all(national_all_rows$share_employed_quality_subgroup ==
+        national_all_rows$share_employed_quality_overall |
+        (is.na(national_all_rows$share_employed_quality_subgroup) &
+           is.na(national_all_rows$share_employed_quality_overall)))
+)
+
+all_metrics <- bind_rows(
+  state %>% mutate(geography = "State"),
+  state_race %>% mutate(geography = "State race/ethnicity"),
+  state_gender %>% mutate(geography = "State gender"),
+  state_disability %>% mutate(geography = "State disability"),
+  national %>% mutate(geography = "National"),
+  race %>% mutate(geography = "National race/ethnicity"),
+  gender %>% mutate(geography = "National gender"),
+  disability %>% mutate(geography = "National disability")
+)
+
+stopifnot(
+  all(all_metrics$share_employed_quality %in% c(1L, NA_integer_)),
+  all(is.na(all_metrics$share_employed) ==
+        is.na(all_metrics$share_employed_quality)),
+  all(is.na(all_metrics$share_employed_lb) ==
+        is.na(all_metrics$share_employed_quality)),
+  all(is.na(all_metrics$share_employed_ub) ==
+        is.na(all_metrics$share_employed_quality)),
+  all(all_metrics$share_employed_lb[!is.na(all_metrics$share_employed)] >= 0),
+  all(all_metrics$share_employed_lb[!is.na(all_metrics$share_employed)] <=
+        all_metrics$share_employed[!is.na(all_metrics$share_employed)]),
+  all(all_metrics$share_employed[!is.na(all_metrics$share_employed)] <=
+        all_metrics$share_employed_ub[!is.na(all_metrics$share_employed)]),
+  all(all_metrics$share_employed_ub[!is.na(all_metrics$share_employed)] <= 1)
+)
+
+year_counts <- all_metrics %>%
+  count(geography, year)
+year_counts
+
+summary_statistics <- all_metrics %>%
+  group_by(geography, year) %>%
+  summarise(
+    rows = n(),
+    missing_estimates = sum(is.na(share_employed)),
+    minimum = min(share_employed, na.rm = TRUE),
+    maximum = max(share_employed, na.rm = TRUE),
+    .groups = "drop"
+  )
+summary_statistics
+
+quality_counts <- all_metrics %>%
+  count(geography, year, share_employed_quality, .drop = FALSE)
+quality_counts
+```
+
+The grade is 1 for an estimate based on at least 30 person records and `NA`
+when the estimate is suppressed below that threshold. State and national
+calculations have no PUMA crosswalk, so the existing county/place allocation
+grades do not apply.
+
+## Estimate distributions
+
+```{r}
+state %>%
+  ggplot(aes(x = factor(year), y = share_employed)) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  labs(
+    title = "State employment estimates by year",
+    x = "ACS year",
+    y = "Share employed, ages 25-54"
+  )
+```
+
+```{r}
+national %>%
+  ggplot(aes(x = year, y = share_employed)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = share_employed_lb, ymax = share_employed_ub), width = 0.15) +
+  scale_x_continuous(breaks = years) +
+  labs(
+    title = "National employment estimates",
+    x = "ACS year",
+    y = "Share employed, ages 25-54"
+  )
+```
+
+```{r}
+national_subgroups %>%
+  filter(subgroup_type != "all") %>%
+  ggplot(aes(x = year, y = share_employed, color = subgroup)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(vars(file_group), scales = "free_y") +
+  scale_x_continuous(breaks = years) +
+  labs(
+    title = "National employment estimates by subgroup",
+    x = "ACS year",
+    y = "Share employed, ages 25-54",
+    color = "Subgroup"
+  )
+```
+
+## State and county comparison
+
+Compare state estimates to the unweighted mean of county estimates within each
+state for 2024. The estimates use different geographic methods: state estimates
+are calculated directly from ACS person records, while county estimates use
+PUMA-to-county allocation. This is a diagnostic comparison, not an equality test.
+
+```{r}
+county_state_comparison <- county %>%
+  filter(year == max(years)) %>%
+  group_by(state) %>%
+  summarise(
+    county_mean = mean(share_employed, na.rm = TRUE),
+    counties = sum(!is.na(share_employed)),
+    .groups = "drop"
+  ) %>%
+  inner_join(
+    filter(state, year == max(years)) %>%
+      select(state, state_estimate = share_employed),
+    by = "state"
+  ) %>%
+  mutate(difference = state_estimate - county_mean)
+
+stopifnot(nrow(county_state_comparison) == 51)
+county_state_comparison %>% summary()
+
+ggplot(county_state_comparison, aes(x = county_mean, y = state_estimate)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_point() +
+  labs(
+    title = "State estimates compared with mean county estimates, 2024",
+    x = "Unweighted mean of county estimates",
+    y = "State estimate"
+  )
+```
