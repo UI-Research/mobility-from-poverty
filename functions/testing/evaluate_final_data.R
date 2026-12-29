@@ -7,7 +7,7 @@
 # Inputs:
 #   exp_form_path (str): the file path (including csv name) to the expectation form for this data file
 #   data (str): the data that is staged to be read out as the final file
-#   geography (str): either "place" or "county" depending on the level of data being tested
+#   geography (str): one of "county", "place", "state", or "national" depending on the level of data being tested
 #   subgroups (logical): a true or false value indicating if the final file has subgroups
 #   confidence_intervals  (logical): a true or false value indicating if the final file has confidence intervals
 # Returns:
@@ -18,6 +18,17 @@ library(tidyverse)
 
 evaluate_final_data <- function(exp_form_path, data, 
                             geography, subgroups = FALSE, confidence_intervals = TRUE) {
+
+  geography <- match.arg(geography, c("county", "place", "state", "national"))
+
+  # look up the geographic columns based on the geography level
+  geo_cols <- switch(
+    geography,
+    county = c("state", "county"),
+    place = c("state", "place"),
+    state = "state",
+    national = character(0)
+  )
 
 #Read in the data expectation form
 exp_form <- read_csv(here::here(exp_form_path),
@@ -32,8 +43,6 @@ exp_form_variables <- exp_form %>%
   mutate(quality_title = ifelse(quality_variables_available_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "quality"), NA_character_),
          ci_low_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "lb"), NA_character_),
          ci_high_title = ifelse(confidence_intervals_yes_or_no == "Yes", paste0(metric_name_as_written_in_final_data_file, "_", "ub"), NA_character_),
-         metric_geography = geography,
-         state = "state", 
          year = "year",
          subgroup = "subgroup",
          subgroup_type = "subgroup_type"
@@ -67,20 +76,19 @@ expected_subgroups <- exp_form %>%
     .[[1]] %>%
     as.numeric()
 
-# check that the file has the necessary columns
-# check that the first few columns are year, state
+# check that the file has the necessary leading columns in order
 data_names <- names(data)
 
-stopifnot(data_names[1] == "year")
-stopifnot(data_names[2] == "state")
-stopifnot(data_names[3] == "county" | data_names[3] == "place")
+expected_leading <- c(
+  "year",
+  geo_cols,
+  if (isTRUE(subgroups)) c("subgroup_type", "subgroup")
+)
 
-if (isTRUE(subgroups)) {
-  
-  stopifnot(data_names[4] == "subgroup_type")
-  stopifnot(data_names[5] == "subgroup")
-  
-}
+stopifnot(
+  length(data_names) >= length(expected_leading),
+  identical(data_names[seq_along(expected_leading)], expected_leading)
+)
 
 #Check if confidence intervals and data quality NA values align
 if (isTRUE(confidence_intervals)) {
@@ -106,28 +114,17 @@ if (isTRUE(confidence_intervals)) {
 }
 
 # check fips
+if (geography %in% c("county", "place", "state")) {
+  stopifnot(all(!is.na(data$state)), all(stringr::str_length(data$state) == 2))
+}
+
 if (geography == "county") {
-  
-  data_geoid <- data |>
-    dplyr::mutate(state = str_pad(state, width = 2, side = "left", pad = "0"),
-                  county = str_pad(county, width = 3, side = "left", pad = "0"),
-                  geoid = paste0(state, county),
-                  geoid_length = stringr::str_length(geoid)) 
-  
+  stopifnot(all(!is.na(data$county)), all(stringr::str_length(data$county) == 3))
 }
 
 if (geography == "place") {
-  
-  data_geoid <- data |>
-    dplyr::mutate(state = str_pad(state, width = 2, side = "left", pad = "0"),
-                  place = str_pad(place, width = 5, side = "left", pad = "0"),
-                  geoid = paste0(state, place),
-                  geoid_length = stringr::str_length(geoid))
-  
+  stopifnot(all(!is.na(data$place)), all(stringr::str_length(data$place) == 5))
 }
-
-# are there missing leading zeros?
-stopifnot(length(unique(dplyr::pull(data_geoid, geoid_length))) == 1)
 
 #Compare final data and exp_form variable titles
 
@@ -139,6 +136,7 @@ if (isTRUE(subgroups)) {
            -quality_variables_available_yes_or_no) %>%
     pivot_longer(cols = everything()) %>%
     pull(value) %>%
+    c(geo_cols) %>%
     na.omit() %>%
     unique() %>%
     sort()
@@ -150,12 +148,13 @@ if (isTRUE(subgroups)) {
            -subgroup_type, -subgroup) %>%
     pivot_longer(cols = everything()) %>%
     pull(value) %>%
+    c(geo_cols) %>%
     na.omit() %>%
     unique() %>%
     sort()
 }
 
-stopifnot(all(exp_form_variables == sort(colnames(data))))
+stopifnot(identical(exp_form_variables, sort(colnames(data))))
 
 ##subgroup values
 if (isTRUE(subgroups)) {
