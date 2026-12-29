@@ -148,6 +148,13 @@ evaluate_final_data <- function(metric_var,
       msg = "Quality flag columns contain values other than 1, 2, 3, or NA."
     ),
     list(
+      # Check metric values and their quality flags are missing in the same rows
+      chk = "Metric and Quality Variables NAs",
+      expr = function() check_quality_flag_NAs(data, tech_spec),
+      cond = TRUE,
+      msg = "Some rows have a quality flag but no metric value, or a metric value but no quality flag."
+    ),
+    list(
       # Check the number of geographies per year matches the expected counts
       chk = "Row Counts",
       expr = function() check_row_counts(data, geo),
@@ -723,6 +730,38 @@ check_quality_flag_values <- function(data) {
   if (nrow(invalid_flags) > 0) {
     stop("Quality flags must be 1, 2, 3, or NA. Found: ",
          paste0(invalid_flags$column, " = ", invalid_flags$flag, collapse = "; "), ".")
+  }
+}
+
+
+#' Checks that metric values and their quality flags are missing in the same rows
+#'
+#' A quality flag of NA means the metric could not be calculated. A flag on a
+#' missing value wrongly suggests there is data, and a value without a flag
+#' leaves users unable to judge it.
+#'
+#' @param data The data that is staged to be read out as the final file.
+#' @param df_tech_spec The technical specification for relevant metric.
+#'
+#' @returns NULL (throws error if any row has only one of the two)
+#'
+check_quality_flag_NAs <- function(data, df_tech_spec) {
+
+  # The tech spec has one row per subgroup type, so keep each metric once
+  metrics <- distinct(df_tech_spec, metric, quality)
+
+  for (i in seq_len(nrow(metrics))) {
+
+    metric <- metrics$metric[i]
+    quality <- metrics$quality[i]
+
+    flag_without_value <- sum(is.na(data[[metric]]) & !is.na(data[[quality]]))
+    value_without_flag <- sum(!is.na(data[[metric]]) & is.na(data[[quality]]))
+
+    if (flag_without_value + value_without_flag > 0) {
+      stop(flag_without_value, " rows have a value for '", quality, "' but not for '", metric, "', and ",
+           value_without_flag, " rows have a value for '", metric, "' but not for '", quality, "'.")
+    }
   }
 }
 
