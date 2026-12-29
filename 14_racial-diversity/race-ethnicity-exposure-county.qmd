@@ -1,5 +1,5 @@
 ---
-title: "Race/Ethnicity Exposure - County"
+title: "Race/Ethnicity Exposure - County, State, and National"
 author: "Aaron R. Williams, Vincent Pancini, and Manu Alcalá Kovalski"
 date: now
 format:
@@ -14,25 +14,28 @@ execute:
   message: false
 ---
 
+
 # Racial/ethnic Exposure
 
-This metric measures the exposure of a given race/ethnicity group to other race/ethnicity groups. The metric is calculated at the Census tract level and then aggregated to the county level. We are interested in Hispanic, non-Hispanic Black, non-Hispanic white, and Other Races and Ethnicities.
+This metric measures the exposure of a given race/ethnicity group to other race/ethnicity groups. The metric is calculated at the Census tract level and then aggregated to the county, state, and national levels. We calculate the metric for counties, states, and the nation. The state and national estimates cover the 50 states and DC. We are interested in Hispanic, non-Hispanic Black, non-Hispanic white, and Other Races and Ethnicities.
 
 1. On average, people who are Hispanic live in neighborhoods that are X% non-Hispanic.
 2. On average, people who are non-Hispanic Black live in neighborhoods that are X% non-non-Hispanic Black.
 3. On average, people who are non-Hispanic white live in neighborhoods that are X% non-non-Hispanic white.
 4. On average, people who are Other Races and Ethnicities live in neighborhoods that are x% non-Other Races and Ethnicities.
 
+## Housekeeping
+
 **Process:**
 
 1. Pull all non-overlapping race/ethnicity groups needed to create Hispanic, non-Hispanic Black, non-Hispanic white, and Other Races and Ethnicities.
 2. Collapse the detailed groups to the four groups of interest.
-3. Calculate the share of a county's racial/ethnic group in each tract.
-4. Calculate exposure to other racial/ethnic groups:
+3. Calculate exposure to other racial/ethnic groups:
     * Calculate Hispanic exposure to other three groups.
     * Calculate non-Hispanic Black exposure to other three groups.
     * Calculate non-Hispanic white exposure to other three groups.
     * Calculate Other Races and Ethnicities exposure to other three groups.
+4. Summarize at the county, state, and national levels.
 5. Validation
 6. Add data quality flags
 7. Save the data
@@ -49,22 +52,23 @@ library(tidylog)
 
 set_urbn_defaults(style = "print")
 
-# source(here::here("14_racial-diversity", "R", "census_api_key.R"))
 source(here::here("14_racial-diversity", "R", "get_vars.R"))
 source(here::here("functions", "testing", "evaluate_final_data.R"))
 ```
 
-## ACS 5-Year Estimates
+## 1. Pull all non-overlapping race/ethnicity groups
 
-### 1. Pull all non-overlapping race/enthnicity groups needed to create Hispanic, non-Hispanic Black, non-Hispanic white, and Other Races and Ethnicities.
+### Pull data
 
-The American Community Survey reports detailed race and ethnicity by the following table.
+Pull all non-overlapping race/ethnicity groups needed to create Hispanic, non-Hispanic Black, non-Hispanic white, and Other Races and Ethnicities. The American Community Survey reports detailed race and ethnicity by the following table.
 
 ```{r}
+#| echo: false
+
 knitr::include_graphics(here::here("14_racial-diversity", "www", "images", "race-ethnicity.png"))
 ```
 
-We pull all of the race/ethnicity counts using `library(censusapi)`. **Note:** This will require a [Census API key](https://api.census.gov/data/key_signup.html). Add the key to `census_api_key-template.R` and then delete then delete "template". It is sourced above.
+We pull all of the race/ethnicity counts using `library(censusapi)`. **Note:** This will require a [Census API key](https://api.census.gov/data/key_signup.html) stored in your environment as `CENSUS_KEY`.
 
 The variable codes for population by race/ethnicity are different for different years. Therefore, we construct a tribble with the variable-year combinations
 
@@ -141,15 +145,18 @@ variable_mapping <- tribble(
   2023, "DP05_0088M", "two_or_more_nh_moe"
 )
 
-pull_and_rename <- function(year) {
+pull_and_rename <- function(year, geography = "tract") {
+  
   vars <- variable_mapping %>%
     filter(year == {{ year }}) %>%
     pull(code)
 
   tracts_raw <-
     get_vars(
-      year = year, vars = vars,
-      geography = "tract", source = "acs/acs5/profile"
+      year = year, 
+      vars = vars,
+      geography = geography, 
+      source = "acs/acs5/profile"
     ) |>
     mutate(year = {{ year }})
 
@@ -171,26 +178,49 @@ pull_and_rename <- function(year) {
 
 years <- c(2016, 2018, 2021, 2023)
 
-if(!file.exists(here::here("14_racial-diversity/data/tracts.csv"))){
+if(!file.exists(here::here("14_racial-diversity", "data", "race-ethnicity_tracts.csv"))){
   tracts_raw <- map(years, ~ pull_and_rename(.x)) |>
   list_rbind() |>
   relocate(year, .before = everything())
   
-  if(!dir.exists(here::here("14_racial-diversity/data"))) {
-  dir.create(here::here("14_racial-diversity/data"))
+  if(!dir.exists(here::here("14_racial-diversity", "data"))) {
+  dir.create(here::here("14_racial-diversity", "data"))
 }
-  write_csv(tracts_raw, here("14_racial-diversity/data/tracts.csv"))
+  write_csv(tracts_raw, here::here("14_racial-diversity", "data", "race-ethnicity_tracts.csv"))
+}
+
+```
+
+```{r}
+# used for state-level quality checks
+if (!file.exists(here::here("14_racial-diversity", "data", "race-ethnicity_states.csv"))) {
+  map(years, ~ pull_and_rename(.x, geography = "state")) |>
+    list_rbind() |>
+    relocate(year, .before = everything()) |>
+    write_csv(here::here("14_racial-diversity", "data", "race-ethnicity_states.csv"))
+}
+
+# used for national-level quality checks
+if (!file.exists(here::here("14_racial-diversity", "data", "race-ethnicity_national.csv"))) {
+  map(years, ~ pull_and_rename(.x, geography = "us")) |>
+    list_rbind() |>
+    relocate(year, .before = everything()) |>
+    write_csv(here::here("14_racial-diversity", "data", "race-ethnicity_national.csv"))
 }
 ```
 
-Since the code chunk above takes roughly 30 minutes to run, we export and import
-the data back
+We locally cache the pulled data by exporting it to CSV files and then importing it back for further processing.
 
 ```{r}
 #| label: export-and-import-tract-data
 
-tracts_raw <- read_csv(here("14_racial-diversity/data/tracts.csv"))
+tracts_raw <- read_csv(here::here("14_racial-diversity", "data", "race-ethnicity_tracts.csv"))
+states_raw <- read_csv(here::here("14_racial-diversity", "data", "race-ethnicity_states.csv"))
+national_raw <- read_csv(here::here("14_racial-diversity", "data", "race-ethnicity_national.csv"))
+
 ```
+
+### Margins of error
 
 Certain estimates are controlled. The margins of errors for these estimates will appear as `-555555555` but [can be treated as zero](https://www.census.gov/content/dam/Census/programs-surveys/acs/guidance/training-presentations/20180418_MOE_Webinar_Transcript.pdf). [Here are all of the special codes.](https://www.census.gov/data/developers/data-sets/acs-1year/data-notes.html)
 
@@ -214,7 +244,7 @@ tracts_cv <- tracts %>%
   )
 ```
 
-Most tracts have very large coefficients of variation. Some of these tracts will be suppressed. Others will be included in calculations but have lower quality scores. Finally, averaging on the county level will reduce some of the imprecision. The following table shows the share of tracts with coefficients of variation greater than 0.4, a very poor CV< for each race/ethnicity group. The shares are very high.
+Most tracts have very large coefficients of variation. Some of these tracts will be suppressed. Others will be included in calculations but have lower quality scores. Finally, averaging on the county level will reduce some of the imprecision. The following table shows the share of tracts with coefficients of variation greater than 0.4, which is a very poor CV for each race/ethnicity group. The shares are very high.
 
 ```{r}
 tracts_cv %>%
@@ -230,7 +260,56 @@ tracts_cv %>%
   )
 ```
 
-### 2. Collapse the detailed groups to the three groups of interest.
+### Geographic comparison
+
+We can compare the tract-level, state-level, and national-level data. 
+
+```{r}
+#| label: check-published-totals
+
+count_vars <- c(
+  "people", "hispanic", "white_nh", "black_nh", "aian_nh", "asian_nh",
+  "nhpi_nh", "census_other_nh", "two_or_more_nh"
+)
+
+state_totals <- tracts %>%
+  summarize(across(all_of(count_vars), sum), .by = c(year, state))
+
+state_differences <- left_join(
+  pivot_longer(state_totals, all_of(count_vars), values_to = "tract_sum"),
+  pivot_longer(select(states_raw, year, state, all_of(count_vars)), all_of(count_vars), values_to = "published"),
+  by = c("year", "state", "name")
+) %>%
+  mutate(difference = tract_sum - published) %>%
+  filter(is.na(difference) | difference != 0)
+
+state_differences
+
+national_totals <- tracts %>%
+  summarize(across(all_of(count_vars), sum), .by = year)
+
+national_differences <- left_join(
+  pivot_longer(national_totals, all_of(count_vars), values_to = "tract_sum"),
+  pivot_longer(select(national_raw, year, all_of(count_vars)), all_of(count_vars), values_to = "published"),
+  by = c("year", "name")
+) %>%
+  mutate(difference = tract_sum - published) %>%
+  filter(is.na(difference) | difference != 0)
+
+national_differences
+
+# 2023 New York likely differs because of ACS Errata Notes 147 and 148
+stopifnot(
+  nrow(state_totals) == nrow(states_raw),
+  nrow(national_totals) == nrow(national_raw),
+  all(state_differences$year == 2023 & state_differences$state == "36"),
+  all(national_differences$year == 2023)
+)
+```
+
+The only differences are in New York in 2023, which also account for the national differences. They are likely due to Census Bureau ACS suppressions ([Errata Note 147](https://www.census.gov/programs-surveys/acs/technical-documentation/errata/147.html) and [Errata Note 148](https://www.census.gov/programs-surveys/acs/technical-documentation/errata/148.html)). The tract sums are short 83,200 people (0.42% of New York), including 55,151 Hispanic residents (1.41%). The 2023 New York and national exposure estimates are calculated from tracts, so they also exclude these residents.
+
+## 2. Collapse the detailed groups to the four groups of interest.
 
 Other Races and Ethnicities includes Non-Hispanic American Indian and Alaska Native alone (`aian_nh`), Non-Hispanic Asian alone (`asian_nh`), non-Hispanic Native Hawaiian and Other Pacific Island alone (`nhpi_nh`), non-Hispanic other (`other_nh`), and non-Hispanic two or more (`two_or_more_nh`).
 
@@ -390,6 +469,8 @@ tracts <- tracts %>%
 Let's plot the relationship between the margins of error and the number of people who identify as the four different race/ethnicity groups in each county. Points that appear above and to the left of the black line have coefficients of variation greater than 0.4.
 
 ```{r}
+#| code-fold: true
+
 tracts %>%
   ggplot(aes(black_nh, black_nh_se)) +
   geom_point(alpha = 0.1, size = 1) +
@@ -439,42 +520,7 @@ tracts %>%
   facet_wrap(. ~ year)
 ```
 
-### 3. Calculate the share of a county's racial/ethnic group in each tract
-
-```{r}
-#| label: conty-shares-in-tracts
-indices <- tracts %>%
-  mutate(
-    share_of_black_nh = black_nh / sum(black_nh),
-    share_of_hispanic = hispanic / sum(hispanic),
-    share_of_other_nh = other_nh / sum(other_nh),
-    share_of_white_nh = white_nh / sum(white_nh),
-    .by = c(year, state, county)
-  )
-```
-
-**Check:** Do the shares in each tract sum to one in a county?
-
-```{r}
-#| label: check-county-sums
-stopifnot(
-  indices %>%
-    group_by(year, state, county) %>%
-    summarize(
-      share_of_black_nh = sum(share_of_black_nh),
-      share_of_hispanic = sum(share_of_hispanic),
-      share_of_other_nh = sum(share_of_other_nh),
-      share_of_white_nh = sum(share_of_white_nh)
-    ) %>%
-    filter(!near(share_of_white_nh, 1) |
-      !near(share_of_black_nh, 1) |
-      !near(share_of_hispanic, 1) |
-      !near(share_of_other_nh, 1)) %>%
-    nrow() == 0
-)
-```
-
-### 4. Calculate exposure to other racial/ethnic groups
+## 3. Calculate exposure to other racial/ethnic groups
 
 * Calculate non-Hispanic Black exposure to the other groups.
 * Calculate Hispanic exposure to the other groups.
@@ -488,7 +534,7 @@ Calculate the complement to each race/ethnic group of interest.
 ```{r}
 #| label: share-other-race-ethnicity
 
-indices <- indices %>%
+indices <- tracts %>%
   mutate(
     non_white_nh = (hispanic + black_nh + other_nh) / people,
     non_black_nh = (hispanic + white_nh + other_nh) / people,
@@ -497,37 +543,54 @@ indices <- indices %>%
   )
 ```
 
+## 4. Summarize at the county, state, and national levels
+
 > We would then take the weighted average across tracts with the weight being the percentage of a county's whites living in each tract. So in a county with only 2 tracts, one tract has 80 whites and only 10 percent of that residents are non-white and in the second tract there are 20 white residents but 50% of the tract is non-white, the white to non-white index would be 0.8 * 0.1 + 0.2 * 0.5 = 0.18. In other words the average white resident lives in a neighborhood in which 18% of his neighbors are non-white
 
-We find the weighted average at the county level of exposure to other race/ethnicity groups weighted by the share of the race/ethnicity group living in each tract. In other words, the 0.1 and 0.5 are `non_white_nh` and the 0.8 and 0.2 are `share_of_white_nh`.
+We find the weighted average of exposure to other race/ethnicity groups weighted by the number of people in the race/ethnicity group living in each tract. In other words, the 0.1 and 0.5 are `non_white_nh` and the weights are the 80 and 20 white residents. Within a county, weighting by these counts is equivalent to weighting by each tract's share of the county's group population.
+
+State and national estimates are calculated directly from tracts. Within-county shares can't be used as weights for these levels because they sum to one in every county, which would weight all counties equally.
 
 ```{r}
 #| label: calc-metrics
 
-county_data <- indices %>%
-  summarize(
-    tracts = n(),
-    people = sum(people),
-    # counts
-    black_nh = sum(black_nh),
-    hispanic = sum(hispanic),
-    other_nh = sum(other_nh),
-    white_nh = sum(white_nh),
-    # standard errors
-    black_nh_se = sqrt(sum(black_nh_moe^2)) / 1.645,
-    hispanic_se = sqrt(sum(hispanic_moe^2)) / 1.645,
-    other_nh_se = sqrt(sum(other_nh_moe^2)) / 1.645,
-    white_nh_se = sqrt(sum(white_nh_moe^2)) / 1.645,
-    # exposures
-    share_black_nh_exposure = weighted.mean(non_black_nh, w = share_of_black_nh),
-    share_hispanic_exposure = weighted.mean(non_hispanic, w = share_of_hispanic),
-    share_other_nh_exposure = weighted.mean(non_other_nh, w = share_of_other_nh),
-    share_white_nh_exposure = weighted.mean(non_white_nh, w = share_of_white_nh),
-    .by = c(year, state, county)
-  )
+#' Aggregate tract-level exposures, counts, and standard errors
+#'
+#' @param data A tibble of tract-level counts and complements
+#' @param groups Unquoted grouping columns (e.g., `c(year, state)`)
+summarize_exposure <- function(data, groups) {
+  data %>%
+    summarize(
+      tracts = n(),
+      people = sum(people),
+      # weighting tracts by group counts gives the average group member's exposure
+      # within-county shares as weights would count every county equally in state and national results
+      # exposures come first because the counts below overwrite the tract columns
+      share_black_nh_exposure = weighted.mean(non_black_nh, w = black_nh),
+      share_hispanic_exposure = weighted.mean(non_hispanic, w = hispanic),
+      share_other_nh_exposure = weighted.mean(non_other_nh, w = other_nh),
+      share_white_nh_exposure = weighted.mean(non_white_nh, w = white_nh),
+      # counts
+      black_nh = sum(black_nh),
+      hispanic = sum(hispanic),
+      other_nh = sum(other_nh),
+      white_nh = sum(white_nh),
+      # standard errors (includes all zero-estimate tracts, so this is a conservative upper bound;
+      # state and national counts are large enough that all still receive quality flag 1)
+      black_nh_se = sqrt(sum(black_nh_moe^2)) / 1.645,
+      hispanic_se = sqrt(sum(hispanic_moe^2)) / 1.645,
+      other_nh_se = sqrt(sum(other_nh_moe^2)) / 1.645,
+      white_nh_se = sqrt(sum(white_nh_moe^2)) / 1.645,
+      .by = {{ groups }}
+    )
+}
+
+county_data <- summarize_exposure(indices, c(year, state, county))
+state_data <- summarize_exposure(indices, c(year, state))
+national_data <- summarize_exposure(indices, year)
 ```
 
-### 5. Validation
+## 5. Validation
 
 The table shows the calculated metrics. Click on the variable columns to sort the table.
 
@@ -614,9 +677,24 @@ Values are missing where the count in the racial group is 0. For example, `share
 map_dbl(county_data, ~ sum(is.na(.)))
 ```
 
+**Check:** Are all state and national values present and bounded by 0 and 1?
+
+```{r}
+#| label: check-state-national-bounds
+
+exposure_values <- bind_rows(state_data, national_data) %>%
+  select(ends_with("_exposure")) %>%
+  unlist()
+
+# between() returns NA for missing values, so this also catches them
+stopifnot(all(between(exposure_values, 0, 1)))
+```
+
 Let's visualize the relationship between a group's share of the population in a county and the calculated exposure metric.
 
 ```{r}
+#| code-fold: true
+
 county_data %>%
   ggplot(aes(black_nh / people, share_black_nh_exposure)) +
   geom_point(
@@ -663,7 +741,7 @@ county_data %>%
   ) +
   labs(
     title = "There is negative relationship between a group's share and exposure",
-    subtitle = "Other Races and Etnicities' share vs. Other Races and Etnicities exposure"
+    subtitle = "Other Races and Ethnicities' share vs. Other Races and Ethnicities exposure"
   ) +
   scatter_grid() +
   facet_wrap(. ~ year)
@@ -686,12 +764,70 @@ county_data %>%
   facet_wrap(. ~ year)
 ```
 
-### 6. Add Data Quality Flags
-
-First, we suppress exposure indices for groups in counties that have fewer than 30 individuals in that group. This excludes many observations that have very imprecise estimates.
+The following plots show the state and national estimates.
 
 ```{r}
-#' Suppress counties
+#| code-fold: true
+#| label: visualize-state-national
+
+
+#' Reshape counts and exposures to one row per group
+#'
+#' @param data Output of `summarize_exposure()`
+pivot_groups <- function(data) {
+
+  data %>%
+    select(year, people, black_nh, hispanic, other_nh, white_nh, ends_with("_exposure")) %>%
+    rename_with(\(x) paste0(x, "_count"), c(black_nh, hispanic, other_nh, white_nh)) %>%
+    rename_with(\(x) str_remove(x, "^share_"), ends_with("_exposure")) %>%
+    pivot_longer(
+      -c(year, people),
+      names_to = c("group", ".value"),
+      names_pattern = "(.+)_(count|exposure)"
+    )
+}
+
+pivot_groups(state_data) %>%
+  ggplot(aes(count / people, exposure)) +
+  geom_point(
+    alpha = 0.3,
+    size = 1
+  ) +
+  scale_y_continuous(
+    expand = c(0, 0),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "State Exposure by Group Share",
+    subtitle = "One point per state and year",
+    x = "Group share of state population",
+    y = "Exposure"
+  ) +
+  scatter_grid() +
+  facet_wrap(. ~ group)
+
+pivot_groups(national_data) %>%
+  ggplot(aes(year, exposure, color = group)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = years) +
+  scale_y_continuous(
+    expand = c(0, 0),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "National Exposure by Group",
+    x = "Year",
+    y = "Exposure"
+  )
+```
+
+## 6. Add Data Quality Flags
+
+First, we suppress exposure indices for groups in counties, states, or the nation that have 30 or fewer individuals in that group. This excludes many observations that have very imprecise estimates.
+
+```{r}
+#' Suppress small counts
 #'
 #' @param race The variable for the count in a race/ethnicity group
 #' @param exposure The variable name for the exposure index
@@ -699,7 +835,7 @@ First, we suppress exposure indices for groups in counties that have fewer than 
 #'
 #' @return
 #'
-suppress_county <- function(race, exposure, threshold) {
+suppress_data <- function(race, exposure, threshold) {
   exposure <- if_else(race <= threshold, as.numeric(NA), exposure)
 
   return(exposure)
@@ -714,13 +850,22 @@ county_data %>%
     .by = c(year)
   )
 
-county_data <- county_data %>%
-  mutate(
-    share_black_nh_exposure = suppress_county(black_nh, share_black_nh_exposure, threshold = 30),
-    share_hispanic_exposure = suppress_county(hispanic, share_hispanic_exposure, threshold = 30),
-    share_other_nh_exposure = suppress_county(other_nh, share_other_nh_exposure, threshold = 30),
-    share_white_nh_exposure = suppress_county(white_nh, share_white_nh_exposure, threshold = 30)
-  )
+#' Suppress all four exposure metrics for groups with counts <= 30
+#'
+#' @param data Output of `summarize_exposure()`
+suppress_summary <- function(data) {
+  data %>%
+    mutate(
+      share_black_nh_exposure = suppress_data(black_nh, share_black_nh_exposure, threshold = 30),
+      share_hispanic_exposure = suppress_data(hispanic, share_hispanic_exposure, threshold = 30),
+      share_other_nh_exposure = suppress_data(other_nh, share_other_nh_exposure, threshold = 30),
+      share_white_nh_exposure = suppress_data(white_nh, share_white_nh_exposure, threshold = 30)
+    )
+}
+
+county_data <- suppress_summary(county_data)
+state_data <- suppress_summary(state_data)
+national_data <- suppress_summary(national_data)
 
 county_data %>%
   summarize(
@@ -734,19 +879,33 @@ county_data %>%
 
 We need to add data quality flags with `1`, `2`, or `3`. The values are outlined in the [data standards](https://github.com/UI-Research/gates-mobility-metrics).
 
-* `1` - If the county coefficient of variation for the count in the group is less than 0.2
-* `2` - If the county coefficient of variation for the count in the group is less than 0.4
-* `3` - If the county coefficient of variation for the count in the group exceeds 0.4 but the value is not `NA`
+* `1` - If the coefficient of variation for the count in the group is less than 0.2
+* `2` - If the coefficient of variation for the count in the group is less than 0.4
+* `3` - If the coefficient of variation for the count in the group exceeds 0.4 but the value is not `NA`
 * `NA` - If the metric is missing
 
 ```{r}
-county_data <- county_data %>%
-  mutate(
-    black_nh_cv = black_nh_se / black_nh,
-    hispanic_cv = hispanic_se / hispanic,
-    other_nh_cv = other_nh_se / other_nh,
-    white_nh_cv = white_nh_se / white_nh
-  )
+#' Calculate coefficients of variation for the four group counts
+#'
+#' @param data Output of `summarize_exposure()`
+calculate_cvs <- function(data) {
+  data %>%
+    mutate(
+      black_nh_cv = black_nh_se / black_nh,
+      hispanic_cv = hispanic_se / hispanic,
+      other_nh_cv = other_nh_se / other_nh,
+      white_nh_cv = white_nh_se / white_nh
+    )
+}
+
+county_data <- calculate_cvs(county_data)
+state_data <- calculate_cvs(state_data)
+national_data <- calculate_cvs(national_data)
+
+```
+
+```{r}
+#| code-fold: true
 
 county_data %>%
   filter(black_nh_cv >= 0.4) %>%
@@ -767,7 +926,8 @@ county_data %>%
     title = "Hispanic: The Worst CVs Will be Dropped for n <= 30",
     subtitle = "hispanic <= 30 in yellow"
   ) +
-  scatter_grid()
+  scatter_grid() +
+  facet_wrap(. ~ year)
 
 county_data %>%
   filter(other_nh_cv >= 0.4) %>%
@@ -795,7 +955,7 @@ county_data %>%
 ```{r}
 #' Assign a data quality flag
 #'
-#' @param race A vector of counts of a race/ethnicity group within a county
+#' @param cv A vector of coefficients of variation for a race/ethnicity group count
 #' @param exposure A race/ethnicity exposure metric
 #'
 #' @return A numeric data quality flag
@@ -811,18 +971,40 @@ set_quality <- function(cv, exposure) {
   return(quality)
 }
 
-county_data <- county_data %>%
-  mutate(
-    share_black_nh_exposure_quality = set_quality(cv = black_nh_cv, exposure = share_black_nh_exposure),
-    share_hispanic_exposure_quality = set_quality(cv = hispanic_cv, exposure = share_hispanic_exposure),
-    share_other_nh_exposure_quality = set_quality(cv = other_nh_cv, exposure = share_other_nh_exposure),
-    share_white_nh_exposure_quality = set_quality(cv = white_nh_cv, exposure = share_white_nh_exposure)
-  )
+#' Add data quality flags for the four exposure metrics
+#'
+#' @param data A summarized tibble with exposure metrics and CVs
+add_quality_flags <- function(data) {
+  data %>%
+    mutate(
+      share_black_nh_exposure_quality = set_quality(cv = black_nh_cv, exposure = share_black_nh_exposure),
+      share_hispanic_exposure_quality = set_quality(cv = hispanic_cv, exposure = share_hispanic_exposure),
+      share_other_nh_exposure_quality = set_quality(cv = other_nh_cv, exposure = share_other_nh_exposure),
+      share_white_nh_exposure_quality = set_quality(cv = white_nh_cv, exposure = share_white_nh_exposure)
+    )
+}
+
+county_data <- add_quality_flags(county_data)
+state_data <- add_quality_flags(state_data)
+national_data <- add_quality_flags(national_data)
 
 count(county_data, share_black_nh_exposure_quality)
 count(county_data, share_hispanic_exposure_quality)
 count(county_data, share_other_nh_exposure_quality)
 count(county_data, share_white_nh_exposure_quality)
+```
+
+**Check:** Do all state and national estimates have a quality flag of `1`?
+
+```{r}
+#| label: check-state-national-quality
+
+quality_flags <- bind_rows(state_data, national_data) %>%
+  select(ends_with("_quality")) %>%
+  unlist()
+
+# a suppressed value has an NA flag, so this also catches suppression
+stopifnot(all(quality_flags == 1))
 ```
 
 Most of the counties with missing values are very small.
@@ -843,7 +1025,7 @@ max(missing$tracts)
 We've produced estimates for every county in every analysis year:
 ```{r}
 ## our universe of counties, by year
-county_targets = read_csv(here("geographic-crosswalks", "data", "county-populations.csv"))
+county_targets = read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv"))
 
 ## the number of calculated counties should be the same as the number of target counties
 stopifnot(
@@ -859,33 +1041,42 @@ stopifnot(
     nrow == 0)
 ```
 
-### 7. Save the Data
+## 7. Save the Data
 
 ```{r}
 #| label: save-data
 
+exposure_columns <- c(
+  "share_black_nh_exposure",
+  "share_black_nh_exposure_quality",
+  "share_hispanic_exposure",
+  "share_hispanic_exposure_quality",
+  "share_other_nh_exposure",
+  "share_other_nh_exposure_quality",
+  "share_white_nh_exposure",
+  "share_white_nh_exposure_quality"
+)
+
 county_data %>%
-  select(
-    year,
-    state,
-    county,
-    share_black_nh_exposure,
-    share_black_nh_exposure_quality,
-    share_hispanic_exposure,
-    share_hispanic_exposure_quality,
-    share_other_nh_exposure,
-    share_other_nh_exposure_quality,
-    share_white_nh_exposure,
-    share_white_nh_exposure_quality
-  ) %>%
+  select(year, state, county, all_of(exposure_columns)) %>%
+  arrange(year, state, county) %>%
   write_csv(here::here("14_racial-diversity", "final", "race-ethnicity-exposure-county.csv"))
+
+state_data %>%
+  select(year, state, all_of(exposure_columns)) %>%
+  arrange(year, state) %>%
+  write_csv(here::here("14_racial-diversity", "final", "race-ethnicity-exposure-state.csv"))
+
+national_data %>%
+  select(year, all_of(exposure_columns)) %>%
+  arrange(year) %>%
+  write_csv(here::here("14_racial-diversity", "final", "race-ethnicity-exposure-national.csv"))
 ```
 
 ## Testing
 
 ```{r}
-final_data <- read_csv(here::here("14_racial-diversity", "final", 
-                                  "final", "race-ethnicity-exposure-county.csv"),
+final_data <- read_csv(here::here("14_racial-diversity", "final", "race-ethnicity-exposure-county.csv"),
                        show_col_types = FALSE)
 
 evaluate_final_data(
