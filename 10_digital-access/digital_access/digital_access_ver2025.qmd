@@ -137,9 +137,9 @@ if ( length( list.files(here("10_digital-access/data/raw/ipums")) ) == 0 ) {
 # 'usa_00022.xml', 'usa_00023.xml', and 'usa_00024.xml' for me but will have some 
 # different value for whoever re-runs this code file
   
-  ipums_xml_2018 <- here("10_digital-access/data/raw/ipums/usa_00022.xml")
-  ipums_xml_2021 <- here("10_digital-access/data/raw/ipums/usa_00023.xml")
-  ipums_xml_2023 <- here("10_digital-access/data/raw/ipums/usa_00024.xml")
+  ipums_xml_2018 <- here("10_digital-access/data/raw/ipums/usa_00001.xml")
+  ipums_xml_2021 <- here("10_digital-access/data/raw/ipums/usa_00002.xml")
+  ipums_xml_2023 <- here("10_digital-access/data/raw/ipums/usa_00003.xml")
 }
 
 ```
@@ -420,6 +420,7 @@ all_acs_raw <- all_acs_raw |>
       .default = NA_integer_)
     )
 
+
 ```
 
 
@@ -592,9 +593,20 @@ mutate(HHWTD_DIGITAL_ACCESS = if_else(DIGITAL_ACCESS == 1, HHWT, 0))
 acs5_county <- acs5_county |>
 mutate(HHWTD_DIGITAL_ACCESS = if_else(DIGITAL_ACCESS == 1, HHWT, 0))
 
+# State and national level variables do not require a crosswalk.
+# Take household weighted digital access directly from all ACS data
+
+acs5_state <- all_acs_raw |>
+  mutate(HHWTD_DIGITAL_ACCESS =
+           if_else(DIGITAL_ACCESS == 1, HHWT, 0))
+
+acs5_national <- all_acs_raw |>
+  mutate(HHWTD_DIGITAL_ACCESS =
+           if_else(DIGITAL_ACCESS == 1, HHWT, 0))
+
 ```
 
-For quality measures, compute effective sample size count for each county/place which is the unweighted sum of households present in the data for each geography. The effective sample will indicate the actual number of survey records that will factor into metric calculation as we do not want to include geographies with less than 30 records for quality purposes.
+For quality measures, compute effective sample size count for each county, place, state, and country which is the unweighted sum of households present in the data for each geography. The effective sample will indicate the actual number of survey records that will factor into metric calculation as we do not want to include geographies with less than 30 records for quality purposes. State and national geographies should not have sum of households below 30. 
 
 ```{r}
 #| label: create-effective-sample-county
@@ -646,7 +658,58 @@ acs5_place |>
 
 ```
 
-Using the weighted digital access measure, we will compute the county and place level metric. The digital access metric will represent the number of households that have digital access divided by the total number of households for a given geography at the county/place level. The numerator represents the households which have access to high speed internet and a tablet/laptop computer. The denominator represents all the households that do (either with subscription or without) and do not have access to the internet.
+
+```{r}
+#| label: create-effective-sample-state
+
+# Create effective sample count variable for state
+acs5_state <- acs5_state |>
+    group_by(YEAR, STATE) |>
+    mutate(
+      effective_sample_count = n()
+    ) |>
+    ungroup()
+
+# Summarize effective sample count information for state
+acs5_state |>
+  group_by(YEAR, STATE) |>
+  summarise(
+    effective_sample_count = first(effective_sample_count)
+  ) |>
+  ungroup() |>
+  summarise(
+    total_states = n(),
+    effective_30_sample_states = sum(effective_sample_count > 30)
+  )
+
+```
+
+
+```{r}
+#| label: create-effective-sample-national
+
+# Create effective sample count variable for national level
+acs5_national <- acs5_national |>
+    group_by(YEAR) |>
+    mutate(
+      effective_sample_count = n()
+    ) |>
+    ungroup()
+
+# Summarize effective sample count information for national level
+acs5_national |>
+  group_by(YEAR) |>
+  summarise(
+    effective_sample_count = first(effective_sample_count)
+  ) |>
+  ungroup() |>
+  summarise(
+    total_places = n(),
+    effective_30_sample_places = sum(effective_sample_count > 30)
+  )
+
+```
+Using the weighted digital access measure, we will compute the county, place, state, and national level metrics. The digital access metric will represent the number of households that have digital access divided by the total number of households for a given geography at the county/place/state/national level. The numerator represents the households which have access to high speed internet and a tablet/laptop computer. The denominator represents all the households that do (either with subscription or without) and do not have access to the internet.
 
 Please note that when calculating share of digital access, the denominator depends on the universe of observation variable `CINETHH` so it will also include the households (through `HHWT`) for which `HHWTD_DIGITAL_ACCESS` is `NA`. But the numerator depends on a composite variable (`DIGITAL_ACCESS`) referencing `CIHISPEED` so it will not take into account households where `HHWTD_DIGITAL_ACCESS` is `NA`.
 
@@ -690,13 +753,15 @@ share_dig_acc_county <-
 # Geography can take values "COUNTY" or "place"
 # Subgroup can take values "RACE_ETHNICITY" or "INCOME"
 
-compute_share_dig_acc_subgroup <- function(data, geo, subgroup_vars) {
+compute_share_dig_acc_subgroup <- function(data, geo = NULL, subgroup_vars) {
   
-  data <- data |>
-  select(c("YEAR", "STATE", all_of(geo), "HHWTD_DIGITAL_ACCESS", "HHWT", 
+state <- if (!is.null(geo)) "STATE"  # NEW: Null for national level 
+
+ data <- data |>
+  select(c("YEAR", all_of(state), all_of(geo), "HHWTD_DIGITAL_ACCESS", "HHWT", 
             all_of(subgroup_vars))) |>
   # Group data by geography and subgroup
-  group_by(across(c("YEAR", "STATE", all_of(geo), all_of(subgroup_vars)))) |>
+  group_by(across(c("YEAR", all_of(state), all_of(geo), all_of(subgroup_vars)))) |>
   summarise(
     # Sum households with digital access, remove households assigned `NA`
     subgroup_dig_acc = sum(HHWTD_DIGITAL_ACCESS, na.rm=TRUE),
@@ -715,7 +780,7 @@ compute_share_dig_acc_subgroup <- function(data, geo, subgroup_vars) {
    share_digital_access = if_else(effective_sample_count < 30, NA_real_, 
                                                             share_digital_access)
   ) |>
-  select(c("YEAR", "STATE", geo, subgroup_vars,"effective_sample_count", 
+  select(c("YEAR", all_of(state), all_of(geo), all_of(subgroup_vars),"effective_sample_count", 
     "share_digital_access")) |>
   janitor::clean_names()
 
@@ -784,6 +849,89 @@ share_dig_acc_place_income <-
 
 ```
 
+### State
+
+```{r}
+#| label: digital-access-state
+
+# Compute share of households with digital access in a given state
+share_dig_acc_state <-  acs5_state |>
+  # Filter places with less than 30 samples (shouldn't filter out any for state)
+  filter(effective_sample_count >= 30) |>
+  group_by(YEAR, STATE) |>
+  summarise(
+    effective_sample_count = n(),
+    # Sum households with digital access, remove households assigned `NA`
+    state_dig_acc = sum(HHWTD_DIGITAL_ACCESS, na.rm = TRUE),
+    # Total households include all households that do/do not have access
+    total = sum(HHWT),
+    effective_sample_count = first(effective_sample_count),
+    .groups = "drop"
+  ) |>
+  # Calculate share of households with digital access
+  mutate(
+    share_digital_access = state_dig_acc/total
+  ) |>
+select(YEAR, STATE, share_digital_access, effective_sample_count) |> janitor::clean_names()
+
+```
+
+### State subgroups: Race-Ethnicity & Income
+
+```{r}
+#| label: digital-access-state-subgroups
+
+# Compute share of households with digital access in a given place by race-ethnicity
+share_dig_acc_state_race_ethnicity <- 
+    compute_share_dig_acc_subgroup(acs5_state, "STATE", "RACE_ETHNICITY")
+
+  
+# Compute share of households with digital access in a given place by income
+share_dig_acc_state_income <- 
+    compute_share_dig_acc_subgroup(acs5_state, "STATE", "INCOME")
+
+```
+
+### National
+
+```{r}
+#| label: digital-access-national
+
+# Compute share of households with digital access
+share_dig_acc_national <- acs5_national |>
+  # Filter places with less than 30 samples (shouldn't filter out any for national)
+  filter(effective_sample_count >= 30) |>
+  group_by(YEAR) |>
+  summarise(
+    effective_sample_count = n(),
+  # Sum households with digital access, remove households assigned `NA`
+    dig_acc = sum(HHWTD_DIGITAL_ACCESS, na.rm = TRUE),
+    # Total households include all households that do/do not have access
+    total = sum(HHWT),
+    share_digital_access = dig_acc / total,
+    .groups = "drop"
+  ) |>
+  select(YEAR, share_digital_access, effective_sample_count) |> janitor::clean_names()
+
+```
+
+### National subgroups: Race-Ethnicity & Income
+
+```{r}
+#| label: digital-access-national-subgroups
+
+# Compute share of households with digital access in a given place by race-ethnicity
+share_dig_acc_national_race_ethnicity <- 
+    compute_share_dig_acc_subgroup(acs5_national, subgroup_vars = "RACE_ETHNICITY")
+
+# Compute share of households with digital access in a given place by income
+share_dig_acc_national_income <- 
+    compute_share_dig_acc_subgroup(acs5_national, subgroup_vars = "INCOME")
+
+
+```
+
+
 ## Explore Metric {#explore-metric}
 
 Let's assess the digital access metric. As the share of digital access metric is a proportion, it's value should fall between 0 and 1 (inclusive) and we need to verify this.
@@ -795,7 +943,10 @@ Let's assess the digital access metric. As the share of digital access metric is
 
 all_df <- list(share_dig_acc_county, share_dig_acc_county_income, 
                 share_dig_acc_county_race_ethnicity, share_dig_acc_place,
-                share_dig_acc_place_income, share_dig_acc_place_race_ethnicity)
+                share_dig_acc_place_income, share_dig_acc_place_race_ethnicity, 
+                share_dig_acc_state, share_dig_acc_state_income, 
+                share_dig_acc_state_race_ethnicity,share_dig_acc_national, 
+                share_dig_acc_national_income, share_dig_acc_national_race_ethnicity)
 
 # Find min and max values for digital access metric
 max_vals <- sapply(all_df, function(x) max(x$share_digital_access, na.rm=TRUE))
@@ -806,7 +957,11 @@ min_vals <- sapply(all_df, function(x) min(x$share_digital_access, na.rm=TRUE))
 min_max_check <- data.frame(
     df_name = c('share_dig_acc_county', 'share_dig_acc_county_income', 
                 'share_dig_acc_county_race_ethnicity', 'share_dig_acc_place',
-                'share_dig_acc_place_income', 'share_dig_acc_place_race_ethnicity'),
+                'share_dig_acc_place_income', 'share_dig_acc_place_race_ethnicity',
+                'share_dig_acc_state', 'share_dig_acc_state_income', 
+                'share_dig_acc_state_race_ethnicity', 'share_dig_acc_national', 
+                'share_dig_acc_national_income', 'share_dig_acc_national_race_ethnicity'
+                ),
     min_greater_than_equal_zero = sapply(min_vals, function(x) x >= 0),
     max_less_than_equal_one = sapply(max_vals, function(x) x <= 1)
 
@@ -814,7 +969,6 @@ min_max_check <- data.frame(
 
 print(min_max_check)
 
-rm(all_df)
 ```
 
 The digital access metric should have a value of `NA` when effective sample size is less than 30. Let's verify this.
@@ -822,43 +976,32 @@ The digital access metric should have a value of `NA` when effective sample size
 ```{r}
 #| label: metric-value-checks
 
-# Check that if effective sample size is less than 30, then share of digital access only has NA values 
-stopifnot( !any( 
-                (share_dig_acc_county$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_county$share_digital_access) 
-          ))
 
-stopifnot( !any( 
-                (share_dig_acc_county_income$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_county_income$share_digital_access) 
-          ))
+# Checks that all digital access metrics within each dataframe are 'NA'
+# when sample size is less than 30
+# Each dataframe should return NULL. An error means at least one share with
+# a sample size under 30 is not NA. 
+# If an error occurs, run function for each dataframe individually.
 
-stopifnot( !any( 
-                (share_dig_acc_county_race_ethnicity$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_county_race_ethnicity$share_digital_access) 
-          ))
+metric_value_check <- function(df) {
 
-stopifnot( !any( 
-                (share_dig_acc_place$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_place$share_digital_access) 
-          ))
+stopifnot( "Shares must be NA when sample size is under 30" = !any(
+(df$effective_sample_count < 30) &
+!is.na(df$share_digital_access)
+) )
 
-stopifnot( !any( 
-                (share_dig_acc_place_race_ethnicity$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_place_race_ethnicity$share_digital_access) 
-          ))
+}
 
-stopifnot( !any( 
-                (share_dig_acc_place_income$effective_sample_count < 30) &        
-                 !is.na(share_dig_acc_place_income$share_digital_access) 
-          ))
+sapply(all_df, metric_value_check)
+
+rm(all_df)
 
 ```
 
-To get a better sense of the distribution of the digital access metric, we visualize it for both county and place.
+To get a better sense of the distribution of the digital access metric, we visualize it for county, place, state, and country.
 
 ```{r} 
-#| label: metric-place-county-visualization
+#| label: metric-visualization
 
 # Share of digital access metric by county
 share_dig_acc_county |>
@@ -881,6 +1024,29 @@ share_dig_acc_place |>
       y = "Count",
       x = "Share of Digital Access"
     )
+
+# Share of digital access metric by state
+share_dig_acc_state |>
+    ggplot(aes(x = share_digital_access)) +
+    geom_histogram(color = "blue", fill = alpha("blue", 0.3), binwidth = 0.02) +
+    facet_grid(cols = vars(year), scales = "free_x") +
+    labs(
+      title = "Share of Digital Access - State",
+      y = "Count",
+      x = "Share of Digital Access"
+    )
+
+# Share of digital access metric by whole country
+
+share_dig_acc_national |>
+  ggplot(aes(x = factor(year), y = share_digital_access)) +
+  geom_col(color = "blue", fill = alpha("blue", 0.3)) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(
+    title = "Share of Digital Access - US",
+    x = "Year",
+    y = "Share of Digital Access"
+  )
 
 ```
 
@@ -971,17 +1137,137 @@ quantile(share_dig_acc_place_income$share_digital_access, na.rm=TRUE)
 skimr::skim(share_dig_acc_place_income)
 
 ```
+
+### Visualizing Digital Access for State by Race and Ethnicity
+
+```{r}
+
+metric_visualization_subgroup(
+  share_dig_acc_state_race_ethnicity, 
+  "race_ethnicity",
+  "State")
+
+quantile(share_dig_acc_state_race_ethnicity$share_digital_access, na.rm=TRUE)
+skimr::skim(share_dig_acc_state_race_ethnicity)
+
+```
+
+### Visualizing Digital Access for State by Income
+
+```{r}
+
+metric_visualization_subgroup(
+  share_dig_acc_state_income, 
+  "income",
+  "State")
+
+quantile(share_dig_acc_state_income$share_digital_access, na.rm=TRUE)
+skimr::skim(share_dig_acc_state_income)
+
+```
+
+### Visualizing Digital Access for the U.S. by Race and Ethnicity
+
+```{r}
+
+# Changing function to geom_col to work on the national level
+
+share_dig_acc_national_race_ethnicity |>
+  ggplot(aes(x = race_ethnicity, y = share_digital_access)) +
+  geom_col(color = "blue", fill = alpha("blue", 0.3)) +
+  facet_grid(cols = vars(year)) +
+  scale_x_discrete(labels = scales::label_wrap(12)) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(
+    title = "Share of Digital Access by Race and Ethnicity",
+    subtitle = "National",
+    x = NULL,
+    y = "Share of Digital Access"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 9))
+
+# Another option
+
+share_dig_acc_national_race_ethnicity |>
+  ggplot(aes(x = share_digital_access, y = "")) +
+  geom_col(color = "blue", fill = alpha("blue", 0.3)) +
+  facet_grid(rows = vars(race_ethnicity), cols = vars(year),
+             labeller = labeller(race_ethnicity = label_wrap_gen(15))) +
+  scale_x_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1),
+                     labels = scales::percent) +
+  labs(
+    title = "Share of Digital Access by Race and Ethnicity",
+    subtitle = "National",
+    x = "Share of Digital Access",
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(size = 8, angle = 0))
+
+quantile(share_dig_acc_national_race_ethnicity$share_digital_access, na.rm=TRUE)
+skimr::skim(share_dig_acc_national_race_ethnicity)
+
+
+```
+
+### Visualizing Digital Access for the U.S. by Income
+
+```{r}
+
+# Changing function to geom_col to work on the national level
+
+share_dig_acc_national_income |>
+  ggplot(aes(x = income, y = share_digital_access)) +
+  geom_col(color = "blue", fill = alpha("blue", 0.3)) +
+  facet_grid(cols = vars(year)) +
+  scale_x_discrete(labels = scales::label_wrap(12)) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(
+    title = "Share of Digital Access by Income",
+    subtitle = "National",
+    x = NULL,
+    y = "Share of Digital Access"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 9))
+
+# Another option
+
+share_dig_acc_national_income |>
+  ggplot(aes(x = share_digital_access, y = "")) +
+  geom_col(color = "blue", fill = alpha("blue", 0.3)) +
+  facet_grid(rows = vars(income), cols = vars(year),
+             labeller = labeller(income = label_wrap_gen(15))) +
+  scale_x_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1),
+                     labels = scales::percent) +
+  labs(
+    title = "Share of Digital Access by Income",
+    subtitle = "National",
+    x = "Share of Digital Access",
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(strip.text.y = element_text(size = 8, angle = 0))
+
+quantile(share_dig_acc_national_income$share_digital_access, na.rm=TRUE)
+skimr::skim(share_dig_acc_national_income)
+
+```
+
 :::
 
 ## Metric Quality {#metric-quality}
 
 Determining the quality of the digital access metric is a two step process that considers an effective sample test and geographic allocation test.
 
--   Effective sample test entails that for the IPUMS micro data each geography must have a sample of at least 30 survey responses otherwise we report the metric as NA for that geography. This is useful because counties/places with an extremely small number of households sampled would have a poorer data quality.
+-   Effective sample test entails that for the IPUMS micro data each geography must have a sample of at least 30 survey responses otherwise we report the metric as NA for that geography. This is useful because counties/places with an extremely small number of households sampled would have a poorer data quality. 
 
--   Geographic allocation test leverages the project crosswalks (either from PUMA to county or PUMA to place for IPUMS data) which include a measure for quality based on the area of the IPUMS geography (PUMA) that falls within the target geography (county/place). This helps figure out how much of the data associated with a county/place actually came from that county/place and is measured by the `sum_products` variable in the crosswalks (for more information see ["Generate Puma to County Crosswalk"](geographic-crosswalks/generate_puma_county_crosswalks.qmd) notebook). 
+-   Geographic allocation test leverages the project crosswalks (either from PUMA to county or PUMA to place for IPUMS data) which include a measure for quality based on the area of the IPUMS geography (PUMA) that falls within the target geography (county/place). This helps figure out how much of the data associated with a county/place actually came from that county/place and is measured by the `sum_products` variable in the crosswalks (for more information see ["Generate Puma to County Crosswalk"](geographic-crosswalks/generate_puma_county_crosswalks.qmd) notebook). Geographic allocation tests do not need to be performed for state and national geographies, as the project crosswalks were not utilized for these data.
 
 Combining the above two guidelines for quality testing, the following measure of digital access quality is determined:
+
+FOR PLACE AND COUNTY:
 
 -   Data quality is Strong (`1`): When number of households in a geography is greater than or equal to 30 and 75% or more of the observations (estimated by `sum_products`) are from the county/place.
 
@@ -991,6 +1277,13 @@ Combining the above two guidelines for quality testing, the following measure of
 
 -   Data quality is NA: When number of households in a geography is less than 30.
 
+FOR STATE AND NATIONAL:
+
+-   Data quality is Strong (`1`): When the number of sampled households is greater than or equal to 30.
+
+-   Data quality is NA: When the number of sampled households is less than 30.
+
+For subgroup estimates, the threshold applies to the number of sampled households in that subgroup.
 
 Earlier, the `sum_products` variable was modified for county data. Let's check whether each unique county/place has a singular `sum_products` value associated to make sure we did not introduce any errors. This check will also help extract the `sum_products` associated with each county and place so that we can use these values for computing the quality metric.
 
@@ -1064,6 +1357,14 @@ create_quality_metric <- function(metric_df, quality_df, geo) {
     return (data)
 }
 
+
+# For state and national 
+
+quality_metric_state_nat <- function(df) {
+  df |>
+    mutate(quality_digital_access =
+             if_else(effective_sample_count >= 30, 1, NA_real_))
+}
 ```
 
 
@@ -1091,6 +1392,21 @@ share_dig_acc_place_income <- create_quality_metric(share_dig_acc_place_income,
 
 share_dig_acc_place_race_ethnicity <- create_quality_metric(share_dig_acc_place_race_ethnicity, 
                                               quality_place, "place")
+
+
+# For states
+share_dig_acc_state <- quality_metric_state_nat(share_dig_acc_state)
+
+share_dig_acc_state_income <- quality_metric_state_nat(share_dig_acc_state_income)
+
+share_dig_acc_state_race_ethnicity <- quality_metric_state_nat(share_dig_acc_state_race_ethnicity)
+
+# For national
+share_dig_acc_national <- quality_metric_state_nat(share_dig_acc_national)
+
+share_dig_acc_national_income <- quality_metric_state_nat(share_dig_acc_national_income)
+
+share_dig_acc_national_race_ethnicity <- quality_metric_state_nat(share_dig_acc_national_race_ethnicity)
 
 ```
 
@@ -1143,6 +1459,17 @@ check_data_quality_assignment(share_dig_acc_place_income)
 
 check_data_quality_assignment(share_dig_acc_place_race_ethnicity)
 
+# For state and national
+
+for (df in list(share_dig_acc_state, share_dig_acc_state_income,
+                share_dig_acc_state_race_ethnicity, share_dig_acc_national,
+                share_dig_acc_national_income, share_dig_acc_national_race_ethnicity)) {
+  stopifnot(identical(df$quality_digital_access %in% 1,
+                      df$effective_sample_count >= 30))
+                }
+
+# If nothing returned, passes quality check
+
 ```
 
 ## Evaluate Metric {#evaluate-metric}
@@ -1190,6 +1517,8 @@ places_2022 <- crosswalk_puma_place |>
                 janitor::clean_names() |>
                 distinct(state, place) |>
                 arrange(state, place)
+
+
 
 ```
 
@@ -1348,7 +1677,26 @@ share_dig_acc_place_income |>
       summarise(n = n())
 ```
 
-Expected number of observations are present in the data for county income subgroup, place race-ethnicity subgroup, and place income subgroup for all years (2018, 2021, 2023). However, the above results suggest that there is missingness in digital access metric observation for `Black, Non-Hispanic` race-ethnicity subgroup data for some counties in 2021 and 2023. This missing data is likely the result of subgroup samples not being present in the data for some counties when we drill down to the subgroup level from the overall county level.  
+
+```{r}
+# For state, there should be 51 state rows per year (including DC), 204 for race-ethnicity and 102 for income.
+# National should have 1, 4, and 2, rows per year
+
+
+stopifnot(
+  nrow(share_dig_acc_state) == 51 * 3,
+  nrow(share_dig_acc_state_income) == 51 * 2 * 3,
+  nrow(share_dig_acc_state_race_ethnicity) == 51 * 4 * 3,
+  nrow(share_dig_acc_national) == 3,
+  nrow(share_dig_acc_national_income) == 2 * 3,
+  nrow(share_dig_acc_national_race_ethnicity) == 4 * 3
+)
+
+# Nothing returned, row checks are correct 
+
+```
+
+Expected number of observations are present in the data for county income subgroup, place race-ethnicity subgroup, and place income subgroup for all years (2018, 2021, 2023), and national and state income/race-ethnicity subgroups. However, the above results suggest that there is missingness in digital access metric observation for `Black, Non-Hispanic` race-ethnicity subgroup data for some counties in 2021 and 2023. This missing data is likely the result of subgroup samples not being present in the data for some counties when we drill down to the subgroup level from the overall county level.  
 
 ```{r}
 
@@ -1451,7 +1799,7 @@ stopifnot(check_geography_equivalence(counties_2022,
 
 ## Final Data {#final-data}
 
-The final output files will include digital access metric calculated for county and place at the overall and subgroup level.
+The final output files will include digital access metric calculated for county, place, state, and country at the overall and subgroup level.
 
 The subgroups level data files should include a row indicating the metric value for the overall population. We need to add "All" subgroup to the race-ethnicity and income variables in the data. This data will be extracted from the overall final data and appended to the subgroup data.
 
@@ -1572,6 +1920,40 @@ stopifnot(check_geography_equivalence(places_2022,
                             filter(year == 2023, income == "All"), "place"))
 ```
 
+
+```{r}
+#| label: add-overall-subgroup-row-state
+# For state
+
+# Add `All` metric value to subgroup data sets
+share_dig_acc_state_race_ethnicity <- create_all_subgroup(
+                                              share_dig_acc_state,
+                                              share_dig_acc_state_race_ethnicity,
+                                              "race_ethnicity")
+
+share_dig_acc_state_income <- create_all_subgroup(
+                                              share_dig_acc_state,
+                                              share_dig_acc_state_income,
+                                              "income")
+```
+
+
+```{r}
+#| label: add-overall-subgroup-row-national
+# For country
+
+# Add `All` metric value to subgroup data sets
+share_dig_acc_national_race_ethnicity <- create_all_subgroup(
+                                              share_dig_acc_national,
+                                              share_dig_acc_national_race_ethnicity,
+                                              "race_ethnicity")
+
+share_dig_acc_national_income <- create_all_subgroup(
+                                              share_dig_acc_national,
+                                              share_dig_acc_national_income,
+                                              "income")
+```
+
 The final data files need to be formatted according to UMF guidelines mentioned in the GitHub Wiki:
 
 [2_Data Structure and Expectations](https://github.com/UI-Research/mobility-from-poverty/wiki/2_Data-Structure-and-Expectations%E2%80%AF) [9_Final File Output](https://github.com/UI-Research/mobility-from-poverty/wiki/9_Final-File-Output)
@@ -1584,20 +1966,22 @@ The final data files need to be formatted according to UMF guidelines mentioned 
 #' @param `subgroups` is a indicator variable for the presence of subgroup in the final data
 #' @param `subgroup_var` is a character variable for the name of the subgroup in the data 
 #'  and can take values "race_ethnicity" and "income", defaults to NA
-#' @param `geo` indicates whether data is for "county" or "place"
+#' @param `geo` indicates whether data is for "county", "place", or "state"
 #' 
 #' @return Data frame with the final data formatted
 
-create_final_data <- function(data, subgroups, subgroup_var = NA, geo) {
+create_final_data <- function(data, subgroups, subgroup_var = NA, geo = NULL) {
+
+state <- if (!is.null(geo)) "state" # NEW for national
 
     if (!subgroups) {
         
       data <- data |> 
                 # Order the data
-                arrange(year, state, geo) |>
+                arrange(year, across(all_of(c(state, geo)))) |>
                 # Rename variables
                 rename(share_digital_access_quality = quality_digital_access) |>
-                select(year, state, geo, share_digital_access, share_digital_access_quality)
+                select(year, all_of(state), all_of(geo), share_digital_access, share_digital_access_quality)
       
       }
       
@@ -1605,7 +1989,7 @@ create_final_data <- function(data, subgroups, subgroup_var = NA, geo) {
 
       data <- data |> 
                 # Order the data
-                arrange(year, state, geo, subgroup_var) |>
+                arrange(year, across(all_of(c(state, geo))), {{subgroup_var}}) |>
                 # Rename variables
                 rename(
                         share_digital_access_quality = quality_digital_access,
@@ -1617,7 +2001,7 @@ create_final_data <- function(data, subgroups, subgroup_var = NA, geo) {
                                     (subgroup == "All") ~ "all",
                                     TRUE ~ as.character({{subgroup_var}}) )
                 ) |>
-                  select(year, state, geo, subgroup_type, subgroup, 
+                  select(year, all_of(state), all_of(geo), subgroup_type, subgroup, 
                           share_digital_access, share_digital_access_quality)
     }
 
@@ -1634,18 +2018,34 @@ create_final_data <- function(data, subgroups, subgroup_var = NA, geo) {
 final_share_dig_acc_county <- create_final_data(share_dig_acc_county, FALSE, geo = "county")
 
 final_share_dig_acc_county_race_ethnicity <- create_final_data(share_dig_acc_county_race_ethnicity, 
-                                                                      TRUE, "race_ethnicity", "county")
+TRUE, "race_ethnicity", "county")
 
 final_share_dig_acc_county_income <- create_final_data(share_dig_acc_county_income, 
-                                                              TRUE, "income", "county")
+TRUE, "income", "county")
 
 # For place
 final_share_dig_acc_place <- create_final_data(share_dig_acc_place, FALSE, geo = "place")
 
 final_share_dig_acc_place_race_ethnicity <- create_final_data(share_dig_acc_place_race_ethnicity,
-                                                                          TRUE, "race_ethnicity", "place")
+TRUE, "race_ethnicity", "place")
 
 final_share_dig_acc_place_income <- create_final_data(share_dig_acc_place_income, TRUE, "income", "place")
+
+# For state 
+final_share_dig_acc_state <- create_final_data(share_dig_acc_state, FALSE, geo = "state")
+
+final_share_dig_acc_state_race_ethnicity <- create_final_data(share_dig_acc_state_race_ethnicity,
+TRUE, "race_ethnicity", "state")
+
+final_share_dig_acc_state_income <- create_final_data(share_dig_acc_state_income, TRUE, "income", "state")
+
+# For national
+final_share_dig_acc_national <- create_final_data(share_dig_acc_national, FALSE, geo = NULL)
+
+final_share_dig_acc_national_race_ethnicity <- create_final_data(share_dig_acc_national_race_ethnicity,
+TRUE, "race_ethnicity", geo = NULL)
+
+final_share_dig_acc_national_income <- create_final_data(share_dig_acc_national_income, TRUE, "income", geo = NULL)
 
 ```
 
@@ -1689,7 +2089,6 @@ evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_digita
     data = final_share_dig_acc_place_income, geography = "place",
     subgroups = TRUE, confidence_intervals = FALSE)
 
-
 ```
 
 
@@ -1729,26 +2128,111 @@ save_final_data <- function(data, subgroups, subgroup_var = NA, geo) {
 ```
 
 
-```{r}
 
+```{r}
 #| label: save-final-data
+
+fs::dir_create(here::here("10_digital-access", "data", "final"))
 
 # For county
 save_final_data(final_share_dig_acc_county, FALSE, geo = "county")
-
 save_final_data(final_share_dig_acc_county_race_ethnicity, TRUE, "race_ethnicity", "county")
-
 save_final_data(final_share_dig_acc_county_income, TRUE, "income", "county")
 
 # For place
 save_final_data(final_share_dig_acc_place, FALSE, geo = "place")
-
 save_final_data(final_share_dig_acc_place_race_ethnicity, TRUE, "race_ethnicity", "place")
-
 save_final_data(final_share_dig_acc_place_income, TRUE, "income", "place")
 
+# For state
+save_final_data(final_share_dig_acc_state, FALSE, geo = "state")
+save_final_data(final_share_dig_acc_state_race_ethnicity, TRUE, "race_ethnicity", "state")
+save_final_data(final_share_dig_acc_state_income, TRUE, "income", "state")
+
+# For national
+save_final_data(final_share_dig_acc_national, FALSE, geo = "national")
+save_final_data(final_share_dig_acc_national_race_ethnicity, TRUE, "race_ethnicity", "national")
+save_final_data(final_share_dig_acc_national_income, TRUE, "income", "national")
 ```
 
 
 
+`evaluate_final_data()` doesn't support state or national files, so we check the saved files directly.
+```{r}
+#| label: check-state-national-files
 
+#' Validate schema, completeness, bounds, and subgroups of a saved state or national CSV
+#'
+#' @param file Character filename inside `10_digital-access/data/final/`
+#' @param keys Character vector of identifier columns (`c("year", "state")` or `"year"`)
+#' @param n_rows Expected number of rows in the file
+#' @param subgroups `NULL` for overall files, otherwise "race_ethnicity" or "income"
+
+years <- c(2018, 2021, 2023)
+
+check_final_file <- function(file, keys, n_rows, subgroups = NULL) {
+  data <- read_csv(
+    here::here("10_digital-access", "data", "final", file),
+    col_types = if ("state" %in% keys) cols(state = col_character()),
+    show_col_types = FALSE
+  )
+
+  subgroup_cols <- if (!is.null(subgroups)) c("subgroup_type", "subgroup")
+
+  stopifnot(identical(
+    names(data),
+    c(keys, subgroup_cols, "share_digital_access", "share_digital_access_quality")
+  ))
+  stopifnot(nrow(data) == n_rows)
+  stopifnot(!anyNA(data))
+  stopifnot(!anyDuplicated(select(data, all_of(c(keys, subgroup_cols)))))
+  stopifnot(all(data$year %in% years), n_distinct(data$year) == length(years))
+  stopifnot(all(between(data$share_digital_access, 0, 1)))
+  stopifnot(all(data$share_digital_access_quality == 1))
+
+  if ("state" %in% keys) {
+    stopifnot(all(str_detect(data$state, "^[0-9]{2}$")))
+  }
+
+  if (!is.null(subgroups)) {
+    labels <- switch(
+      subgroups,
+      race_ethnicity = c("Black, Non-Hispanic", "Hispanic",
+                         "Other Races and Ethnicities", "White, Non-Hispanic"),
+      income = c("Less than $50,000", "$50,000 or More")
+    )
+    expected_subgroups <- tibble(
+      subgroup_type = c("all", rep(subgroups, length(labels))),
+      subgroup = c("All", labels)
+    )
+    found_subgroups <- distinct(data, subgroup_type, subgroup)
+
+    stopifnot(nrow(found_subgroups) == nrow(expected_subgroups))
+    stopifnot(nrow(setdiff(found_subgroups, expected_subgroups)) == 0)
+  }
+
+  print(paste(file, "passes all tests!"))
+}
+
+# State
+check_final_file("digital_access_state_all_longitudinal.csv",
+                 keys = c("year", "state"), n_rows = 51 * length(years))
+check_final_file("digital_access_state_race_ethnicity_longitudinal.csv",
+                 keys = c("year", "state"), n_rows = 51 * length(years) * 5,
+                 subgroups = "race_ethnicity")
+check_final_file("digital_access_state_income_longitudinal.csv",
+                 keys = c("year", "state"), n_rows = 51 * length(years) * 3,
+                 subgroups = "income")
+
+# National
+check_final_file("digital_access_national_all_longitudinal.csv",
+                 keys = "year", n_rows = length(years))
+check_final_file("digital_access_national_race_ethnicity_longitudinal.csv",
+                 keys = "year", n_rows = length(years) * 5,
+                 subgroups = "race_ethnicity")
+check_final_file("digital_access_national_income_longitudinal.csv",
+                 keys = "year", n_rows = length(years) * 3,
+                 subgroups = "income")
+
+
+```
