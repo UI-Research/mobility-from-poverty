@@ -238,7 +238,15 @@ pull_acs <- function(years) {
                       geometry = FALSE,
                       output = "wide"
   ) %>% 
-    mutate(year = years)
+    mutate(year = years,
+           geoid = case_when(                                
+      GEOID ==  "02270000100" & year == 2014 ~ "02158000100",
+      GEOID ==  "46113940500" & year == 2014 ~ "46102940500",
+      GEOID ==  "46113940800" & year == 2014 ~ "46102940800",
+      GEOID ==  "46113940900" & year == 2014 ~ "46102940900", 
+      TRUE ~ GEOID
+    )) %>% 
+    select(-GEOID)
 }
 
 acs_tracts <- map_dfr(list(2020, 2019, 2018, 2014), pull_acs)
@@ -288,12 +296,12 @@ enviro_all_clean <- enviro_all_clean %>%
       tract ==  "46113940800" ~ "46102940800",
       tract ==  "46113940900" ~ "46102940900", 
       TRUE ~ tract
-    ))
+    )) 
 ```
 
 The data contains some results that are not at the tract level. Some of these rows can be identified because the tract ID will be entirely zeros.
 
-Create a variable with just the tract ID information alone (remove county and state from the GEOID).
+Create a variable with just the tract ID information alone (remove county and state from the geoid).
 
 ```{r}
 enviro_all_clean <- enviro_all_clean %>% 
@@ -313,13 +321,6 @@ Join onto the ACS tract data so we know we are only keeping census tract level d
 
 ```{r}
 enviro_all_tracts <- acs_tracts %>% 
-   mutate(geoid = case_when(                                
-      GEOID ==  "02270000100" & year == 2014 ~ "02158000100",
-      GEOID ==  "46113940500" & year == 2014 ~ "46102940500",
-      GEOID ==  "46113940800" & year == 2014 ~ "46102940800",
-      GEOID ==  "46113940900" & year == 2014 ~ "46102940900", 
-      TRUE ~ GEOID
-    )) %>% 
   select(geoid, year) %>% 
   left_join(enviro_all_clean, by = c("geoid" = "tract", "year" = "year")) %>% 
   filter(!is.na(tract_id)) %>% 
@@ -332,7 +333,7 @@ This leaves us with approximately 72,525 tracts per year between 2014 and 2019 (
 count(enviro_all_clean, year)
 count(enviro_all_tracts, year)
 
-check <- anti_join(acs_tracts, enviro_all_tracts, by = c("GEOID" = "tract")) %>% 
+check <- anti_join(acs_tracts, enviro_all_tracts, by = c("geoid" = "tract")) %>% 
   filter(total_popE != 0)
 ```
 
@@ -419,7 +420,7 @@ Use ACS data to create a variable for percent of each tract that are people of c
 
 ```{r}
 acs_tracts <- acs_tracts %>%
-  select(year, geoid = GEOID,
+  select(year, geoid,
          total_pop = total_popE,
             total_pop_race = total_pop_raceE,
             wnh = wnhE,
