@@ -1,10 +1,10 @@
 ---
-title: "Poverty Exposure - County"
+title: "Poverty Exposure - County, State, and National"
 author: "Aaron R. Williams, Vincent Pancini, and Manu Alcalá Kovalski"
 date: now
 format:
   html:
-    self-contained: true
+    embed-resources: true
     toc: true
     css: www/web_report.css
 editor_options: 
@@ -16,7 +16,7 @@ execute:
 
 # Poverty Exposure
 
-This metric is the share of people who are poor in a county who live in census tracts with poverty rates over 40%. If a county's overall poverty rate is 20% but people in poverty are spread out evenly across all census tracts, the index would equal 0; if they were heavily concentrated in certain tracts, the index would approach 1.
+This metric is the share of people who are poor in a county, state, or the nation who live in census tracts with poverty rates over 40%. If a county's overall poverty rate is 20% but people in poverty are spread out evenly across all census tracts, the index would equal 0; if they were heavily concentrated in certain tracts, the index would approach 1. We calculate the metric for counties, states, and the nation. The state and national estimates cover the 50 states and DC.
 
 ## Housekeeping
 
@@ -24,15 +24,16 @@ This metric is the share of people who are poor in a county who live in census t
 
 1.  Pull people and poverty rates for Census tracts.
 2.  Create the “Other Races and Ethnicities” subgroup.
-3.  Count the number of people in poverty who live in Census tracts with poverty \> 40% in each county.
-4.  Summarize the tract data to the county-level.
-5.  Divide the number from 2. by the total number of people in poverty in each Census tract.
+3.  Count the number of people in poverty who live in Census tracts with poverty \> 40%.
+4.  Summarize the tract data to the county, state, and national levels.
+5.  Divide the number from 3. by the total number of people in poverty in each county, state, and the nation.
 6.  Validation
 7.  Data quality flags
+8.  Save the data
 
-The most recent version of this metric uses ACS 2017-2021 5-Year Data, released on [2022-12-08](https://www.census.gov/newsroom/press-kits/2022/acs-5-year.html). All numbers come from the Census API. The documentation for the Census API is available [here](https://api.census.gov/data/2021/acs/acs5/profile/variables.html). We pull all of the race/ethnicity counts for 2021 using `library(censusapi)`. **Note:** This will require a [Census API key](https://api.census.gov/data/key_signup.html). Add the key to `census_api_key-template.R` and then delete "template". It is sourced above.
+This version of the metric uses ACS 5-Year Data for 2014, 2016, 2018, 2021, and 2023. All numbers come from the Census API. The documentation for the Census API is available [here](https://api.census.gov/data/2021/acs/acs5/profile/variables.html). We pull all of the race/ethnicity counts for each year using `library(censusapi)`. **Note:** This will require a [Census API key](https://api.census.gov/data/key_signup.html). Add the key to your `.Renviron` as `CENSUS_KEY`; `library(censusapi)` reads it automatically.
 
-To do this we have to identify census tracts with poverty rates over 40% in each county, count the number of residents in those tracts who are poor, sum that up and divide it by the total number of poor residents in the county.
+To do this we have to identify census tracts with poverty rates over 40% in each geography, count the number of residents in those tracts who are poor, sum that up and divide it by the total number of poor residents in the county, state, or nation.
 
 ```{r}
 #| label: setup
@@ -48,8 +49,8 @@ library(here)
 
 set_urbn_defaults(style = "print")
 
-source(here::here("13_economic-inclusion", "R", "census_api_key.R"))
 source(here::here("13_economic-inclusion", "R", "get_vars.R"))
+
 ```
 
 ## 1. Pull people and poverty rates for census tracts
@@ -59,6 +60,10 @@ https://api.census.gov/data/2021/acs/acs5/variables.html
 ```{r}
 #| label: load-tracts-data
 
+#' Pull ACS 5-year poverty status counts and MOEs from the Census API
+#'
+#' @param year Numeric ACS 5-year vintage year
+#' @param geography Character geography level ("tract", "county", "state", or "national")
 get_poverty_status_data <- function(year, geography) {
   vars <- c( # Estimate!!Total!!Income in the past 12 months below poverty level
     # "B00001_001E", # UNWEIGHTED SAMPLE COUNT OF THE POPULATION
@@ -86,7 +91,26 @@ get_poverty_status_data <- function(year, geography) {
     poverty_hispanic_moe = "B17001I_002M"
   )
 
-  # pull census tracts for 2021
+  if (geography %in% c("state", "national")) {
+    
+    data <- getCensus(
+      name = "acs/acs5",
+      vars = vars,
+      region = if (geography == "state") "state" else "us:*",
+      vintage = {{ year }}
+    ) %>%
+      as_tibble() %>%
+      mutate(year = {{ year }})
+    
+    # rename the variables
+    data <- data %>%
+      rename(all_of(vars))
+    
+    return(data)
+    
+  }
+  
+  # pull census tracts for each state
   state_fips <-
     paste0(
       "state:",
@@ -119,22 +143,22 @@ get_poverty_status_data <- function(year, geography) {
 
 years <- c(2014, 2016, 2018, 2021, 2023)
 
-if (!file.exists(here::here("13_economic-inclusion/data/tracts.csv"))) {
+if (!file.exists(here::here("13_economic-inclusion", "data", "tracts.csv"))) {
   tracts_raw <- map(years, ~ get_poverty_status_data(.x, "tract")) |>
     list_rbind() |>
     relocate(year, .before = everything())
 
-  if (!dir.exists(here::here("13_economic-inclusion/data"))) {
-    dir.create(here::here("13_economic-inclusion/data"))
+  if (!dir.exists(here::here("13_economic-inclusion", "data"))) {
+    dir.create(here::here("13_economic-inclusion", "data"))
   }
-  write_csv(tracts_raw, here("13_economic-inclusion/data/tracts.csv"))
+  write_csv(tracts_raw, here::here("13_economic-inclusion", "data", "tracts.csv"))
 }
 ```
 
 ```{r}
 #| label: import-tract-data
 
-tracts_raw <- read_csv(here::here("13_economic-inclusion/data/tracts.csv"))
+tracts_raw <- read_csv(here::here("13_economic-inclusion", "data", "tracts.csv"))
 ```
 
 Some tracts don't have any population. We drop those tracts.
@@ -143,6 +167,8 @@ Some tracts don't have any population. We drop those tracts.
 tracts <- tracts_raw %>%
   tidylog::filter(people > 0)
 ```
+
+## 2. Create the “Other Races and Ethnicities” subgroup
 
 Combine the race/ethnicity groups into the group of interest.
 
@@ -195,7 +221,11 @@ moes <- tracts %>%
   mutate(group = str_replace(group, "_moe", ""))
 
 # combine the point estimates and margins of error
-other_moe <- left_join(values, moes, by = c("year", "state", "county", "tract", "group"))
+other_moe <- left_join(
+  values, 
+  moes, 
+  by = c("year", "state", "county", "tract", "group")
+)
 
 rm(moes, values)
 
@@ -214,7 +244,11 @@ other_moe <- other_moe %>%
   ungroup()
 
 # append to the original data set
-tracts <- left_join(tracts, other_moe, by = c("year", "state", "county", "tract"))
+tracts <- left_join(
+  tracts, 
+  other_moe, 
+  by = c("year", "state", "county", "tract")
+)
 ```
 
 We convert margins of error to standard errors using 1.645 as the critical value ([page 3](https://www2.census.gov/programs-surveys/acs/tech_docs/accuracy/2018_ACS_Accuracy_Document_Worked_Examples.pdf?))
@@ -262,59 +296,48 @@ Look at the standard errors. A large share of the Other Races and Ethnicities ha
 
 ```{r}
 tracts %>%
-  summarize(mean(poverty_other_races_se / poverty_other_races > 0.4), .by = year)
+  summarize(
+    prop_high_cv = mean(poverty_other_races_se / poverty_other_races > 0.4), 
+    .by = year
+  )
+
 ```
 
 Let's look at the margins of error in relation to the counts of people in each race/ethnicity category in each county. Observations to the upper left of the black line have coefficients of variation in excess of 0.4.
 
 ```{r}
-tracts %>%
-  ggplot(aes(poverty_black, poverty_black_se)) +
-  geom_point(alpha = 0.1, size = 0.5) +
-  geom_abline(aes(slope = 0.4, intercept = 0)) +
-  labs(
-    title = "Most Black Estimates Have Large SEs",
-    subtitle = "Line represents a CV of 0.4"
-  ) +
-  coord_equal() +
-  scatter_grid() +
-  facet_wrap(. ~ year)
+#| label: estimate-vs-se
+#| fig-height: 8
 
 tracts %>%
-  ggplot(aes(poverty_hispanic, poverty_hispanic_se)) +
+  select(
+    year,
+    poverty_black, poverty_black_se,
+    poverty_hispanic, poverty_hispanic_se,
+    poverty_other_races, poverty_other_races_se,
+    poverty_white_nonhispanic, poverty_white_nonhispanic_se
+  ) %>%
+  rename_with(
+    ~ paste0(.x, "_estimate"),
+    c(poverty_black, poverty_hispanic, poverty_other_races, poverty_white_nonhispanic)
+  ) %>%
+  pivot_longer(
+    -year,
+    names_to = c("group", ".value"),
+    names_pattern = "poverty_(.+)_(estimate|se)"
+  ) %>%
+  ggplot(aes(estimate, se)) +
+  geom_abline(aes(slope = 0.4, intercept = 0)) +  
   geom_point(alpha = 0.1, size = 0.5) +
-  geom_abline(aes(slope = 0.4, intercept = 0)) +
   labs(
-    title = "Most Hispanic Estimates Have Large SEs",
-    subtitle = "Line represents a CV of 0.4"
+    title = "Most Estimates Have Large SEs",
+    subtitle = "Line represents a CV of 0.4",
+    x = "Estimate",
+    y = "Standard error"
   ) +
-  coord_equal() +
   scatter_grid() +
-  facet_wrap(. ~ year)
+  facet_grid(year ~ group)
 
-tracts %>%
-  ggplot(aes(poverty_other_races, poverty_other_races_se)) +
-  geom_point(alpha = 0.1, size = 0.5) +
-  geom_abline(aes(slope = 0.4, intercept = 0)) +
-  labs(
-    title = "Most Other Races and Ethnicities Estimates Have Large SEs",
-    subtitle = "Line represents a CV of 0.4"
-  ) +
-  coord_equal() +
-  scatter_grid() +
-  facet_wrap(. ~ year)
-
-tracts %>%
-  ggplot(aes(poverty_white_nonhispanic, poverty_white_nonhispanic_se)) +
-  geom_point(alpha = 0.1, size = 0.5) +
-  geom_abline(aes(slope = 0.4, intercept = 0)) +
-  labs(
-    title = "Most White, non-Hispanic Estimates Have Large SEs",
-    subtitle = "Line represents a CV of 0.4"
-  ) +
-  coord_equal() +
-  scatter_grid() +
-  facet_wrap(. ~ year)
 ```
 
 As mentioned earlier, these race/ethnicity groups are not disjoint. Accordingly, summing the groups will result in population counts that exceed the population. It will also result in poverty counts that are inflated.
@@ -330,7 +353,7 @@ tracts %>%
   facet_wrap(. ~ year)
 ```
 
-### 3. Count the number of people in poverty who live in Census tracts with poverty \> 40% in each county.
+## 3. Count the number of people in poverty who live in Census tracts with poverty \> 40%
 
 We turn the count of people in poverty into a rate.
 
@@ -355,112 +378,219 @@ tracts <- tracts %>%
   )
 ```
 
-### 4. Summarize the tract data to the county-level
+## 4. Summarize the tract data to the county, state, and national levels
 
-We calculate the overall poverty and the number of people without a poverty estimate and then sum to the county level.
+### Summarize
+
+We calculate the overall poverty and the number of people without a poverty estimate and then sum to the county, state, and national levels.
 
 ```{r}
-counties_summary <- tracts %>%
-  summarize(
-    people = sum(people),
-    tracts = n(),
-    # poverty
-    poverty = sum(poverty),
-    poverty_black = sum(poverty_black),
-    poverty_hispanic = sum(poverty_hispanic),
-    poverty_other_races = sum(poverty_other_races),
-    poverty_white_nonhispanic = sum(poverty_white_nonhispanic),
-    # high poverty
-    high_poverty = sum(high_poverty),
-    high_poverty_black = sum(high_poverty_black),
-    high_poverty_hispanic = sum(high_poverty_hispanic),
-    high_poverty_other_races = sum(high_poverty_other_races),
-    high_poverty_white_nonhispanic = sum(high_poverty_white_nonhispanic),
-    # standard errors
-    poverty_se = sqrt(sum(poverty_moe^2)) / 1.645,
-    poverty_black_se = sqrt(sum(poverty_black_moe^2)) / 1.645,
-    poverty_hispanic_se = sqrt(sum(poverty_hispanic_moe^2)) / 1.645,
-    poverty_other_races_se = sqrt(sum(poverty_other_races_moe^2)) / 1.645,
-    poverty_white_nonhispanic_se = sqrt(sum(poverty_white_nonhispanic_moe^2)) / 1.645,
-    .by = c(year, state, county)
-  )
+#' Aggregate tract-level poverty counts and MOEs to a higher geography
+#'
+#' @param data A tibble of tract-level poverty data
+#' @param grouping_vector Unquoted grouping columns for summarization (e.g., `c(year, state)`)
+summarize_tracts <- function(data, grouping_vector) {
+  
+  summary_data <- data %>%
+    summarize(
+      people = sum(people),
+      tracts = n(),
+      # poverty
+      poverty = sum(poverty),
+      poverty_black = sum(poverty_black),
+      poverty_hispanic = sum(poverty_hispanic),
+      poverty_other_races = sum(poverty_other_races),
+      poverty_white_nonhispanic = sum(poverty_white_nonhispanic),
+      # high poverty
+      high_poverty = sum(high_poverty),
+      high_poverty_black = sum(high_poverty_black),
+      high_poverty_hispanic = sum(high_poverty_hispanic),
+      high_poverty_other_races = sum(high_poverty_other_races),
+      high_poverty_white_nonhispanic = sum(high_poverty_white_nonhispanic),
+      # standard errors
+      poverty_se = sqrt(sum(poverty_moe^2)) / 1.645,
+      poverty_black_se = sqrt(sum(poverty_black_moe^2)) / 1.645,
+      poverty_hispanic_se = sqrt(sum(poverty_hispanic_moe^2)) / 1.645,
+      poverty_other_races_se = sqrt(sum(poverty_other_races_moe^2)) / 1.645,
+      poverty_white_nonhispanic_se = sqrt(sum(poverty_white_nonhispanic_moe^2)) / 1.645,
+      .by = {{ grouping_vector }}
+    )
+  
+  summary_data <- summary_data %>%
+    mutate(poverty_rate = poverty / people)
+  
+  return(summary_data)
+  
+}
 
-counties_summary <- counties_summary %>%
-  mutate(poverty_rate = poverty / people)
+counties_summary <- summarize_tracts(tracts, grouping_vector = c(year, state, county))
+
+states_summary <- summarize_tracts(tracts, grouping_vector = c(year, state))
+
+national_summary <- summarize_tracts(tracts, grouping_vector = c(year))
+
 ```
 
-We pull in the county-level data and compare it to the calculated county-level data. The poverty rates should be identical; however, they may differ from numbers published elsewhere (like [here](https://www.census.gov/quickfacts/autaugacountyalabama)) that use Small-Area Income and Poverty Estimates (SAIPE).
+### QA
+
+We pull in the published county-, state-, and national-level data and compare them to the tract-aggregated summaries. The poverty rates should match except where the Census Bureau suppressed tract-level (or county- and tract-level) estimates due to data collection or geocoding errors while still publishing higher-level totals. Note also that ACS poverty rates may differ from numbers published elsewhere (like [here](https://www.census.gov/quickfacts/autaugacountyalabama)) that use Small-Area Income and Poverty Estimates (SAIPE).
 
 ```{r}
 #| label: create-counties-test
 
-if (!file.exists(here::here("13_economic-inclusion/data/counties.csv"))) {
+if (!file.exists(here::here("13_economic-inclusion", "data", "counties.csv"))) {
   counties_test <-
     map(years, ~ get_poverty_status_data(.x, "county")) |>
     list_rbind() |>
     relocate(year, .before = everything())
 
-  write_csv(counties_test, here("13_economic-inclusion/data/counties.csv"))
+  write_csv(counties_test, here::here("13_economic-inclusion", "data", "counties.csv"))
 }
+
+if (!file.exists(here::here("13_economic-inclusion", "data", "states.csv"))) {
+  states_test <-
+    map(years, ~ get_poverty_status_data(.x, "state")) |>
+    list_rbind() |>
+    relocate(year, .before = everything())
+
+  write_csv(states_test, here::here("13_economic-inclusion", "data", "states.csv"))
+}
+
+if (!file.exists(here::here("13_economic-inclusion", "data", "national.csv"))) {
+  national_test <-
+    map(years, ~ get_poverty_status_data(.x, "national")) |>
+    list_rbind() |>
+    relocate(year, .before = everything())
+
+  write_csv(national_test, here::here("13_economic-inclusion", "data", "national.csv"))
+}
+
 ```
 
 ```{r}
-counties_test <- read_csv(here::here("13_economic-inclusion/data/counties.csv"))
+counties_test <- read_csv(here::here("13_economic-inclusion", "data", "counties.csv"))
+
 counties_test <- counties_test %>%
   mutate(poverty_rate_test = poverty / people) %>%
   select(year, state, county, poverty, poverty_rate_test) %>%
   arrange(year, state, county)
 ```
 
-**Note:** This test is not currently passing. In particular, two counties have slightly different `poverty_rate`: state == 36 and county 103 and 111
-
 ```{r}
-#| eval: false
+counties_check <- counties_summary %>%
+  select(year, state, county, poverty_rate) %>%
+  left_join(counties_test, by = c("year", "state", "county"))
 
-stopifnot(
-  counties_summary %>%
-    select(year, state, county, poverty_rate) %>%
-    left_join(counties_test, by = c("year", "state", "county")) %>%
-    filter(poverty_rate != poverty_rate_test) %>%
-    nrow() == 0
-)
+stopifnot(!anyNA(counties_check$poverty_rate_test))
 
-rm(counties_test)
+counties_check |>
+  filter(poverty_rate != poverty_rate_test)
+
+rm(counties_test, counties_check)
 ```
 
-### 5. Divide high poverty by total poverty
+The metric covers the 50 states and DC. Puerto Rico (FIPS 72) is excluded: the tract pull skips it, and the state API pull returns it, so we drop it from the state test data.
+
+```{r}
+states_test <- read_csv(
+  here::here("13_economic-inclusion", "data", "states.csv"),
+  col_types = cols(state = col_character())
+)
+
+states_test <- states_test %>%
+  filter(state != "72") %>%
+  mutate(poverty_rate_test = poverty / people) %>%
+  select(year, state, poverty, poverty_rate_test) %>%
+  arrange(year, state)
+
+```
+
+```{r}
+states_check <- states_summary %>%
+  select(year, state, poverty_rate) %>%
+  left_join(states_test, by = c("year", "state"))
+
+stopifnot(!anyNA(states_check$poverty_rate_test))
+
+states_check |>
+  filter(poverty_rate != poverty_rate_test)
+
+rm(states_test, states_check)
+```
+
+```{r}
+national_test <- read_csv(here::here("13_economic-inclusion", "data", "national.csv"))
+
+national_test <- national_test %>%
+  mutate(poverty_rate_test = poverty / people) %>%
+  select(year, poverty, poverty_rate_test) %>%
+  arrange(year)
+```
+
+```{r}
+national_check <- national_summary %>%
+  select(year, poverty_rate) %>%
+  left_join(national_test, by = "year")
+
+stopifnot(!anyNA(national_check$poverty_rate_test))
+
+national_check |>
+  filter(poverty_rate != poverty_rate_test)
+
+rm(national_test, national_check)
+```
+
+The small mismatches above are due to Census Bureau ACS suppressions in 2018 New Mexico ([Errata Note 125](https://www.census.gov/programs-surveys/acs/technical-documentation/errata/125.html)) and 2023 New York ([Errata Note 147](https://www.census.gov/programs-surveys/acs/technical-documentation/errata/147.html) and [Errata Note 148](https://www.census.gov/programs-surveys/acs/technical-documentation/errata/148.html)).
+
+## 5. Divide high poverty by total poverty
 
 We need the conditional logic to deal with division by zero. If there is no poverty then poverty exposure is zero.
 
 ```{r calculate-poverty-exposure}
-counties_summary <- counties_summary %>%
-  mutate(
-    poverty_exposure = high_poverty / poverty,
-    poverty_exposure_black =
-      if_else(condition = poverty_black > 0,
-        true = high_poverty_black / poverty_black,
-        false = 0
-      ),
-    poverty_exposure_hispanic =
-      if_else(condition = poverty_hispanic > 0,
-        true = high_poverty_hispanic / poverty_hispanic,
-        false = 0
-      ),
-    poverty_exposure_other_races =
-      if_else(condition = poverty_other_races > 0,
-        true = high_poverty_other_races / poverty_other_races,
-        false = 0
-      ),
-    poverty_exposure_white_nonhispanic =
-      if_else(condition = poverty_white_nonhispanic > 0,
-        true = high_poverty_white_nonhispanic / poverty_white_nonhispanic,
-        false = 0
-      ),
+#' Calculate overall and subgroup poverty exposure metrics
+#'
+#' @param data A summarized poverty tibble with total and high-poverty counts
+calculate_exposure <- function(data) {
+  
+  data <- data %>%
+    mutate(
+      poverty_exposure = high_poverty / poverty,
+      poverty_exposure_black =
+        if_else(condition = poverty_black > 0,
+                true = high_poverty_black / poverty_black,
+                false = 0
+        ),
+      poverty_exposure_hispanic =
+        if_else(condition = poverty_hispanic > 0,
+                true = high_poverty_hispanic / poverty_hispanic,
+                false = 0
+        ),
+      poverty_exposure_other_races =
+        if_else(condition = poverty_other_races > 0,
+                true = high_poverty_other_races / poverty_other_races,
+                false = 0
+        ),
+      poverty_exposure_white_nonhispanic =
+        if_else(condition = poverty_white_nonhispanic > 0,
+                true = high_poverty_white_nonhispanic / poverty_white_nonhispanic,
+                false = 0
+        ),
+    )
+  
+  stopifnot(
+    all(map_dbl(data, ~ sum(is.na(.x))) == 0)
   )
+  
+  return(data)
+  
+}
 
-stopifnot(
-  all(map_dbl(counties_summary, ~ sum(is.na(.x))) == 0)
-)
+counties_summary <- calculate_exposure(counties_summary)
+
+states_summary <- calculate_exposure(states_summary)
+
+national_summary <- calculate_exposure(national_summary)
+
 ```
 
 Let's look at the highest values.
@@ -471,6 +601,18 @@ counties_summary %>%
   select(year, state, county, poverty_exposure)
 ```
 
+```{r}
+states_summary %>%
+  arrange(desc(poverty_exposure)) %>%
+  select(year, state, poverty_exposure)
+```
+
+```{r}
+national_summary %>%
+  arrange(desc(poverty_exposure)) %>%
+  select(year, poverty_exposure)
+```
+
 There shouldn't be any missing values.
 
 ```{r}
@@ -479,11 +621,23 @@ stopifnot(
     filter(is.na(poverty_exposure)) %>%
     nrow() == 0
 )
+
+stopifnot(
+  states_summary %>%
+    filter(is.na(poverty_exposure)) %>%
+    nrow() == 0
+)
+
+stopifnot(
+  national_summary %>%
+    filter(is.na(poverty_exposure)) %>%
+    nrow() == 0
+)
 ```
 
-### 6. Validation
+## 6. Validation
 
-#### "All" file
+### "All" file
 
 The table shows the calculated metrics. Click on the variable columns to sort the table.
 
@@ -569,7 +723,50 @@ counties_summary %>%
   facet_wrap(. ~ year)
 ```
 
-#### Subgroups File
+```{r}
+
+states_summary %>%
+  arrange(state, year) %>%
+  ggplot(aes(poverty_rate, poverty_exposure, group = state)) +
+  geom_point(
+    alpha = 0.4,
+    size = 1
+  ) +
+  geom_path(
+    alpha = 0.2,
+    linewidth = 1,
+    color = "gray"
+  ) +
+  scale_y_continuous(
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  scatter_grid() +
+  labs(title = "State Poverty Rate and State Poverty Exposure Are Related")
+
+national_summary %>%
+  arrange(year) %>%
+  ggplot(aes(poverty_rate, poverty_exposure)) +
+  geom_point(
+    size = 2
+  ) +
+  geom_path(
+    alpha = 0.4,
+    linewidth = 1
+  ) +
+  scale_y_continuous(
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  scatter_grid() +
+  labs(title = "National Poverty Rate and National Poverty Exposure Are Related")
+
+
+```
+
+
+
+### Subgroups File
 
 ```{r validation-plots-subgroups}
 counties_summary_subgroups_plots <- counties_summary %>%
@@ -605,7 +802,11 @@ counties_summary_subgroups_plots %>%
   ) +
   facet_wrap(. ~ year)
 
-counties_summary_subgroups_plots <- left_join(counties_summary_subgroups_plots, select(counties_summary, -poverty_exposure), by = c("year", "state", "county"))
+counties_summary_subgroups_plots <- left_join(
+  counties_summary_subgroups_plots, 
+  select(counties_summary, -poverty_exposure), 
+  by = c("year", "state", "county")
+)
 
 counties_summary_subgroups_plots %>%
   filter(subgroup != "All") %>%
@@ -664,10 +865,10 @@ counties_summary_subgroups_plots %>%
 rm(counties_summary_subgroups_plots)
 ```
 
-### 7. Quality Flags
+## 7. Quality Flags
 
 ```{r}
-#' Suppress counties
+#' Suppress small counts
 #'
 #' @param race The variable for the count in a race/ethnicity group
 #' @param exposure The variable name for the exposure index
@@ -675,7 +876,7 @@ rm(counties_summary_subgroups_plots)
 #'
 #' @return
 #'
-suppress_county <- function(race, exposure, threshold) {
+suppress_data <- function(race, exposure, threshold) {
   exposure <- if_else(race <= threshold, as.numeric(NA), exposure)
   return(exposure)
 }
@@ -690,44 +891,53 @@ counties_summary %>%
     .by = year
   )
 
-counties_summary <- counties_summary %>%
-  mutate(
-    # overall
-    poverty_exposure =
-      suppress_county(
-        race = poverty,
-        exposure = poverty_exposure,
-        threshold = 30
-      ),
-    # black
-    poverty_exposure_black =
-      suppress_county(
-        race = poverty_black,
-        exposure = poverty_exposure_black,
-        threshold = 30
-      ),
-    # hispanic
-    poverty_exposure_hispanic =
-      suppress_county(
-        race = poverty_hispanic,
-        exposure = poverty_exposure_hispanic,
-        threshold = 30
-      ),
-    # other races and ethnicities
-    poverty_exposure_other_races =
-      suppress_county(
-        race = poverty_other_races,
-        exposure = poverty_exposure_other_races,
-        threshold = 30
-      ),
-    # white, non-hispanic
-    poverty_exposure_white_nonhispanic =
-      suppress_county(
-        race = poverty_white_nonhispanic,
-        exposure = poverty_exposure_white_nonhispanic,
-        threshold = 30
-      )
-  )
+#' Suppress overall and subgroup poverty exposure metrics for counts <= 30
+#'
+#' @param data A summarized poverty tibble with poverty counts and exposure metrics
+suppress_summary <- function(data) {
+  data %>%
+    mutate(
+      # overall
+      poverty_exposure =
+        suppress_data(
+          race = poverty,
+          exposure = poverty_exposure,
+          threshold = 30
+        ),
+      # black
+      poverty_exposure_black =
+        suppress_data(
+          race = poverty_black,
+          exposure = poverty_exposure_black,
+          threshold = 30
+        ),
+      # hispanic
+      poverty_exposure_hispanic =
+        suppress_data(
+          race = poverty_hispanic,
+          exposure = poverty_exposure_hispanic,
+          threshold = 30
+        ),
+      # other races and ethnicities
+      poverty_exposure_other_races =
+        suppress_data(
+          race = poverty_other_races,
+          exposure = poverty_exposure_other_races,
+          threshold = 30
+        ),
+      # white, non-hispanic
+      poverty_exposure_white_nonhispanic =
+        suppress_data(
+          race = poverty_white_nonhispanic,
+          exposure = poverty_exposure_white_nonhispanic,
+          threshold = 30
+        )
+    )
+}
+
+counties_summary <- suppress_summary(counties_summary)
+states_summary <- suppress_summary(states_summary)
+national_summary <- suppress_summary(national_summary)
 
 counties_summary %>%
   summarize(
@@ -742,20 +952,29 @@ counties_summary %>%
 
 We need to add data quality flags with `1`, `2`, or `3`. The values are outlined in the [data standards](https://github.com/UI-Research/gates-mobility-metrics).
 
--   `1` - If the county coefficient of variation for the count in the group is less than 0.2
--   `2` - If the county coefficient of variation for the count in the group is less than 0.4
--   `3` - If the county coefficient of variation for the count in the group exceeds 0.4
+-   `1` - If the coefficient of variation for the count in the group is less than 0.2
+-   `2` - If the coefficient of variation for the count in the group is less than 0.4
+-   `3` - If the coefficient of variation for the count in the group exceeds 0.4
 -   `NA` - If the metric is missing
 
 ```{r}
-counties_summary <- counties_summary %>%
-  mutate(
-    poverty_cv = poverty_se / poverty,
-    poverty_black_cv = poverty_black_se / poverty_black,
-    poverty_hispanic_cv = poverty_hispanic_se / poverty_hispanic,
-    poverty_other_races_cv = poverty_other_races_se / poverty_other_races,
-    poverty_white_nonhispanic_cv = poverty_white_nonhispanic_se / poverty_white_nonhispanic
-  )
+#' Calculate coefficients of variation for overall and subgroup poverty counts
+#'
+#' @param data A summarized poverty tibble with poverty counts and standard errors
+calculate_cvs <- function(data) {
+  data %>%
+    mutate(
+      poverty_cv = poverty_se / poverty,
+      poverty_black_cv = poverty_black_se / poverty_black,
+      poverty_hispanic_cv = poverty_hispanic_se / poverty_hispanic,
+      poverty_other_races_cv = poverty_other_races_se / poverty_other_races,
+      poverty_white_nonhispanic_cv = poverty_white_nonhispanic_se / poverty_white_nonhispanic
+    )
+}
+
+counties_summary <- calculate_cvs(counties_summary)
+states_summary <- calculate_cvs(states_summary)
+national_summary <- calculate_cvs(national_summary)
 
 counties_summary %>%
   filter(poverty_cv >= 0.4) %>%
@@ -815,7 +1034,7 @@ counties_summary %>%
 ```{r}
 #' Assign a data quality flag
 #'
-#' @param race A vector of counts of a race/ethnicity group within a county
+#' @param cv A vector of coefficients of variation for a race/ethnicity group
 #' @param exposure A race/ethnicity exposure metric
 #'
 #' @return A numeric data quality flag
@@ -831,20 +1050,37 @@ set_quality <- function(cv, exposure) {
   return(quality)
 }
 
-counties_summary <- counties_summary %>%
-  mutate(
-    poverty_exposure_quality = set_quality(cv = poverty_cv, exposure = poverty_exposure),
-    poverty_exposure_black_quality = set_quality(cv = poverty_black_cv, exposure = poverty_exposure_black),
-    poverty_exposure_hispanic_quality = set_quality(cv = poverty_hispanic_cv, exposure = poverty_exposure_hispanic),
-    poverty_exposure_other_races_quality = set_quality(cv = poverty_other_races_cv, exposure = poverty_exposure_other_races),
-    poverty_exposure_white_nonhispanic_quality = set_quality(cv = poverty_white_nonhispanic_cv, exposure = poverty_exposure_white_nonhispanic)
-  )
+#' Add data quality flags for overall and subgroup poverty exposure metrics
+#'
+#' @param data A summarized poverty tibble with exposure metrics and CVs
+add_quality_flags <- function(data) {
+  data %>%
+    mutate(
+      poverty_exposure_quality = set_quality(cv = poverty_cv, exposure = poverty_exposure),
+      poverty_exposure_black_quality = set_quality(cv = poverty_black_cv, exposure = poverty_exposure_black),
+      poverty_exposure_hispanic_quality = set_quality(cv = poverty_hispanic_cv, exposure = poverty_exposure_hispanic),
+      poverty_exposure_other_races_quality = set_quality(cv = poverty_other_races_cv, exposure = poverty_exposure_other_races),
+      poverty_exposure_white_nonhispanic_quality = set_quality(cv = poverty_white_nonhispanic_cv, exposure = poverty_exposure_white_nonhispanic)
+    )
+}
+
+counties_summary <- add_quality_flags(counties_summary)
+states_summary <- add_quality_flags(states_summary)
+national_summary <- add_quality_flags(national_summary)
 
 count(counties_summary, poverty_exposure_quality)
 count(counties_summary, poverty_exposure_black_quality)
 count(counties_summary, poverty_exposure_hispanic_quality)
 count(counties_summary, poverty_exposure_other_races_quality)
 count(counties_summary, poverty_exposure_white_nonhispanic_quality)
+
+```
+
+State and national estimates should have no suppressed values. Even using tract-summed margins of error (which are conservative when aggregating across zero-estimate tracts), all state and national quality flags equal `1`.
+
+```{r}
+stopifnot(!anyNA(select(states_summary, contains("exposure"))))
+stopifnot(!anyNA(select(national_summary, contains("exposure"))))
 ```
 
 Most of the counties with missing values are very small.
@@ -863,9 +1099,9 @@ max(missing$people)
 max(missing$tracts)
 ```
 
-### 8. Save the data
+## 8. Save the data
 
-#### All File
+### All File
 
 We need to include all counties in the published data even if we don't have a metric for the county. We load the county file and join our metrics to the county file.
 
@@ -874,7 +1110,11 @@ We need to include all counties in the published data even if we don't have a me
 all_counties <- read_csv(here::here("geographic-crosswalks", "data", "county-populations.csv")) |>
   filter(year %in% years)
 
-final_data <- left_join(all_counties, counties_summary, by = c("year", "state", "county")) %>%
+final_data <- left_join(
+  all_counties, 
+  counties_summary,
+  by = c("year", "state", "county")
+) %>%
   select(year,
     state,
     county,
@@ -889,44 +1129,58 @@ write_csv(
 )
 ```
 
-#### Subgroup File
+### Subgroup File
+
+The same function reshapes the county, state, and national summaries into the subgroup format.
 
 ```{r}
-# create a long version of the subgroup data
-counties_summary_subgroups <- counties_summary %>%
-  select(year, state, county, contains("exposure")) %>%
-  # pivot to very long
-  pivot_longer(c(-year, -state, -county), names_to = "subgroup", values_to = "poverty_exposure") %>%
-  # create new variable names
-  mutate(variable = if_else(str_detect(subgroup, "_quality"),
-    "poverty_exposure_quality",
-    "poverty_exposure"
-  )) %>%
-  mutate(subgroup = str_remove(subgroup, "_quality")) %>%
-  # pivot to long
-  pivot_wider(names_from = variable, values_from = poverty_exposure) %>%
-  # clean up names
-  mutate(
-    subgroup =
-      recode(
-        subgroup,
-        poverty_exposure = "All",
-        poverty_exposure_black = "Black",
-        poverty_exposure_hispanic = "Hispanic",
-        poverty_exposure_other_races = "Other Races and Ethnicities",
-        poverty_exposure_white_nonhispanic = "White, Non-Hispanic"
-      )
-  )
+#' Reshape wide exposure and quality columns into the long subgroup file format
+#'
+#' @param data A summarized poverty tibble with exposure and quality columns
+#' @param id_cols Character vector of geographic and year identifier column names
+pivot_subgroups <- function(data, id_cols) {
+  data %>%
+    select(all_of(id_cols), contains("exposure")) %>%
+    pivot_longer(-all_of(id_cols), names_to = "subgroup", values_to = "value") %>%
+    mutate(
+      variable = if_else(
+        str_detect(subgroup, "_quality"),
+        "share_poverty_exposure_quality",
+        "share_poverty_exposure"
+      ),
+      subgroup = str_remove(subgroup, "_quality")
+    ) %>%
+    pivot_wider(names_from = variable, values_from = value) %>%
+    mutate(
+      subgroup =
+        recode(
+          subgroup,
+          poverty_exposure = "All",
+          poverty_exposure_black = "Black",
+          poverty_exposure_hispanic = "Hispanic",
+          poverty_exposure_other_races = "Other Races and Ethnicities",
+          poverty_exposure_white_nonhispanic = "White, Non-Hispanic"
+        ),
+      subgroup_type = if_else(subgroup == "All", "all", "race-ethnicity")
+    ) %>%
+    select(
+      all_of(id_cols),
+      subgroup_type,
+      subgroup,
+      share_poverty_exposure,
+      share_poverty_exposure_quality
+    ) %>%
+    arrange(across(all_of(id_cols)), subgroup_type, subgroup)
+}
+
+counties_summary_subgroups <- pivot_subgroups(counties_summary, c("year", "state", "county"))
 
 # check the bounds of the poverty exposure metric
-stopifnot(min(counties_summary_subgroups$poverty_exposure, na.rm = TRUE) >= 0)
-stopifnot(max(counties_summary_subgroups$poverty_exposure, na.rm = TRUE) <= 1)
+stopifnot(min(counties_summary_subgroups$share_poverty_exposure, na.rm = TRUE) >= 0)
+stopifnot(max(counties_summary_subgroups$share_poverty_exposure, na.rm = TRUE) <= 1)
 ```
 
 ```{r}
-counties_summary_subgroups <- counties_summary_subgroups %>%
-  mutate(subgroup_type = if_else(subgroup == "All", "all", "race-ethnicity"))
-
 # create a frame with all possible rows
 all_counties_subgroups <-
   expand_grid(
@@ -935,7 +1189,8 @@ all_counties_subgroups <-
   ) %>%
   mutate(subgroup_type = if_else(subgroup == "All", "all", "race-ethnicity"))
 
-final_data_race_ethnicity <- left_join(all_counties_subgroups,
+final_data_race_ethnicity <- left_join(
+  all_counties_subgroups,
   counties_summary_subgroups,
   by = c("year", "state", "county", "subgroup_type", "subgroup")
 ) %>%
@@ -944,8 +1199,8 @@ final_data_race_ethnicity <- left_join(all_counties_subgroups,
     county,
     subgroup_type,
     subgroup,
-    share_poverty_exposure = poverty_exposure,
-    share_poverty_exposure_quality = poverty_exposure_quality
+    share_poverty_exposure,
+    share_poverty_exposure_quality
   ) |>
   arrange(year, state, county)
 
@@ -955,10 +1210,61 @@ write_csv(
 )
 ```
 
+### State and National Files
+
+The state and national files only contain the 50 states and DC, so we write the summaries directly.
+
+```{r save-state-national}
+final_data_state <- states_summary %>%
+  select(
+    year,
+    state,
+    share_poverty_exposure = poverty_exposure,
+    share_poverty_exposure_quality = poverty_exposure_quality
+  ) %>%
+  arrange(year, state)
+
+final_data_national <- national_summary %>%
+  select(
+    year,
+    share_poverty_exposure = poverty_exposure,
+    share_poverty_exposure_quality = poverty_exposure_quality
+  ) %>%
+  arrange(year)
+
+write_csv(
+  final_data_state,
+  here::here("13_economic-inclusion", "final", "poverty-exposure_state.csv")
+)
+
+write_csv(
+  final_data_national,
+  here::here("13_economic-inclusion", "final", "poverty-exposure_national.csv")
+)
+```
+
+```{r save-state-national-subgroups}
+final_data_race_ethnicity_state <- pivot_subgroups(states_summary, c("year", "state"))
+final_data_race_ethnicity_national <- pivot_subgroups(national_summary, "year")
+
+stopifnot(all(between(final_data_race_ethnicity_state$share_poverty_exposure, 0, 1)))
+stopifnot(all(between(final_data_race_ethnicity_national$share_poverty_exposure, 0, 1)))
+
+write_csv(
+  final_data_race_ethnicity_state,
+  here::here("13_economic-inclusion", "final", "poverty-exposure_race-ethnicity_state.csv")
+)
+
+write_csv(
+  final_data_race_ethnicity_national,
+  here::here("13_economic-inclusion", "final", "poverty-exposure_race-ethnicity_national.csv")
+)
+```
+
 ## Testing
 
 ```{r}
-source(here::here("functions/testing/evaluate_final_data.R"))
+source(here::here("functions", "testing", "evaluate_final_data.R"))
 
 final_county_data <- read_csv(here::here("13_economic-inclusion", "final", "poverty-exposure_county.csv"), show_col_types = FALSE)
 
@@ -970,7 +1276,7 @@ evaluate_final_data(
 ```
 
 ```{r}
-final_county_data_subgroups <- read_csv(here::here("13_economic-inclusion/final/poverty-exposure_race-ethnicity_county.csv"), show_col_types = FALSE)
+final_county_data_subgroups <- read_csv(here::here("13_economic-inclusion", "final", "poverty-exposure_race-ethnicity_county.csv"), show_col_types = FALSE)
 
 
 evaluate_final_data(
@@ -978,4 +1284,57 @@ evaluate_final_data(
   data = final_county_data_subgroups, geography = "county",
   subgroups = TRUE, confidence_intervals = FALSE
 )
+```
+
+`evaluate_final_data()` doesn't support state or national files, so we check them directly.
+
+```{r}
+#' Validate schema, completeness, bounds, and subgroups of a saved state or national CSV
+#'
+#' @param file Character filename inside `13_economic-inclusion/final/`
+#' @param keys Character vector of identifier columns (e.g., `c("year", "state")` or `"year"`)
+#' @param n_rows Expected number of rows in the file
+#' @param subgroups Logical indicating whether the file includes race/ethnicity subgroups
+check_final_file <- function(file, keys, n_rows, subgroups = FALSE) {
+  data <- read_csv(
+    here::here("13_economic-inclusion", "final", file),
+    col_types = cols(state = col_character()),
+    show_col_types = FALSE
+  )
+
+  subgroup_cols <- if (subgroups) c("subgroup_type", "subgroup")
+
+  stopifnot(identical(
+    names(data),
+    c(keys, subgroup_cols, "share_poverty_exposure", "share_poverty_exposure_quality")
+  ))
+  stopifnot(nrow(data) == n_rows)
+  stopifnot(!anyNA(data))
+  stopifnot(!anyDuplicated(select(data, all_of(c(keys, subgroup_cols)))))
+  stopifnot(all(data$year %in% years), n_distinct(data$year) == length(years))
+  stopifnot(all(between(data$share_poverty_exposure, 0, 1)))
+  stopifnot(all(data$share_poverty_exposure_quality %in% 1:3))
+
+  if ("state" %in% keys) {
+    stopifnot(all(str_detect(data$state, "^[0-9]{2}$")))
+  }
+
+  if (subgroups) {
+    expected_subgroups <- tibble(
+      subgroup_type = c("all", rep("race-ethnicity", 4)),
+      subgroup = c("All", "Black", "Hispanic", "Other Races and Ethnicities", "White, Non-Hispanic")
+    )
+    found_subgroups <- distinct(data, subgroup_type, subgroup)
+
+    stopifnot(nrow(found_subgroups) == nrow(expected_subgroups))
+    stopifnot(nrow(setdiff(found_subgroups, expected_subgroups)) == 0)
+  }
+
+  print(paste(file, "passes all tests!"))
+}
+
+check_final_file("poverty-exposure_state.csv", keys = c("year", "state"), n_rows = 51 * length(years))
+check_final_file("poverty-exposure_national.csv", keys = "year", n_rows = length(years))
+check_final_file("poverty-exposure_race-ethnicity_state.csv", keys = c("year", "state"), n_rows = 51 * length(years) * 5, subgroups = TRUE)
+check_final_file("poverty-exposure_race-ethnicity_national.csv", keys = "year", n_rows = length(years) * 5, subgroups = TRUE)
 ```
