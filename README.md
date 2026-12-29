@@ -56,6 +56,7 @@ This guide is a work-in-progress. If there are any ambiguities or unresolved que
     -   [Code Reviews in GitHub](#code-reviews-in-github)
     -   [Code Branching for Reviewers](#code-branching-for-reviewers)
 -   [Creating the Final File](#creating-the-final-file)
+-   [State and National Results](#state-and-national-results)
 -   [Data Dictionary](#data-dictionary)
 -   [External Users](#external-users)
 -   [Contact](#contact)
@@ -215,7 +216,7 @@ This section will walk through the standards around data starting with the raw d
 
 -   Starting or raw data should be pulled using code or should be added to Box. Only final data files should be added GitHub repository.
 -   Whenever possible, programs should pull data directly from the original source, meaning raw data does not have to be downloaded manually prior to code execution for the program to work. For example, programs that rely on aggregated American Community Survey (ACS) data should write code that uses the [Census API](https://www.census.gov/data/developers/data-sets.html) to pull in micro data; for [R programmers] the [ipumsr package](https://developer.ipums.org/docs/v2/apiprogram/clients/) is a great tool for pulling ACS microdata from IPUMS using code.
--   When it is not possible to pull data in code, please download the data raw data files into this [Box folder](https://urbanorg.app.box.com/folder/277418607770?s=gpqd26sk5kqlymnfngyvjfs4qf9o2zvc) so that it can be made universally available to all contributors on the project. Ensure that files have clear names and code is clearly commented so it is clear to other users what data is being used and where it is stored. Also, ensure that programs are written so they do not save over the starting/raw data file(s).
+-   When it is not possible to pull data in code, please download the data raw data files into the relevant year folder within this [Box folder](https://urbanorg.box.com/s/goqb6qemmgx6djgejvuzyz8rg1b8i9mq) so that it can be made universally available to all contributors on the project. Ensure that files have clear names and code is clearly commented so it is clear to other users what data is being used and where it is stored. Also, ensure that programs are written so they do not save over the starting/raw data file(s).
 -   Programs should have detailed commentary on where the data is being pulled from and any specifics around accessing it (where to go, what to select, etc.) regardless of whether it is downloaded in the code or on to Box.
 
 ## Joining variables
@@ -526,6 +527,54 @@ There will be two final files.
 The first file with be a year-county file with one row per county per year.
 The second file will be county-level file with only the most recent year of data for each variable.
 Both files will be [tidy data](https://vita.had.co.nz/papers/tidy-data.pdf) with each variable in its own column, each observation in its own row, and each value in its own cell.
+
+# State and National Results
+
+## Motivation
+
+The current data repository was set up to support county-level and city-level data. We now want to add state-level data, including the District of Columbia, and national-level data while:
+
+-   Providing reproducible code.
+-   Providing code workflows that are easy to maintain.
+-   Providing a clean data folder with organized output data.
+-   Providing clear documentation.
+-   Calculating results from the raw input data rather than aggregating existing county or place results.
+
+## Design Decisions
+
+### Code Storage
+
+When possible, code that creates national and state-level metric data should be integrated into the existing predictor programs. This minimizes changes that could affect current metric production.
+
+For example, the predictor `01_employment-opportunities` has a county-level QMD document where the initial steps import and clean the underlying ACS data used to create the metric. Code for state and national results should be added to this document in a "National/State" section.
+
+If state or national calculations require fundamental changes to the programming approach, such as for predictor `17_access-to-health-services`, create a new program for the state and national data production. Store the new program in the same folder as the existing metric code, for example `17_access-to-health-services/access_health-services-nation-state.qmd`.
+
+### Data Aggregation
+
+Move everything in the `data/` folder into geography-specific folders: `county/`, `place/`, `state/`, and `national/`. Write state and national results to their respective folders to avoid confusion with CSV output that contains county or place metric data.
+
+### Data Formatting
+
+Use the following variable order for state and national files:
+
+| Geography | Variable order |
+|:----------|:---------------|
+| National | `year`, `subgroup`, `metric_name` |
+| State | `year`, `state`, `state_name`, `subgroup`, `metric_name` |
+
+Copy the metric name and subgroup name formatting used in the final output files in `data/`. These formatting requirements are described in this README.
+
+### Branch Separation
+
+Create national and state results on a separate branch while the `tranche4` updates proceed. The `tranche4` updates have a shorter timeline, so this separation allows data updates to continue before the state and national work is finalized.
+
+## Validation
+
+-   Extend `evaluate_final_data()` and `evaluate_input_data()` to accept `geography = "state"` and `geography = "national"`.
+-   Check state and national values against county aggregates.
+-   For counts, the sum of county values should match the state figure when both come from the same source. The sum of state values should be close to the national figure. The figures may differ because territory-level data may be missing.
+-   For shares and rates, a population-weighted mean of county values should be close to the directly estimated state and national values. Flag large gaps for review.
 
 # Data Dictionary
 
