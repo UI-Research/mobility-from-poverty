@@ -142,31 +142,42 @@ mean(invalid_precincts)
 
 ```
 
-We make the geometries valid. `st_make_valid()` can return a `GEOMETRYCOLLECTION` if it fixes a polygon by adding a line or a point. We keep only the polygon parts and combine them into one feature so that each precinct stays one row. 
+We make the geometries valid using a 1 cm precision grid to avoid floating-point noding errors across GEOS versions. `st_make_valid()` can return a `GEOMETRYCOLLECTION` if it fixes a polygon by adding a line or a point. We keep only the polygon parts and combine them into one feature so that each precinct stays one row. 
 
 ```{r}
 #| label: make-valid
 
-precincts <- st_make_valid(precincts)
+n_precincts <- nrow(precincts)
+
+precincts <- precincts |>
+  st_set_precision(100) |>
+  st_make_valid()
 
 # a collection is a mixture of geometry types
 is_collection <- st_geometry_type(precincts) == "GEOMETRYCOLLECTION"
 
-# fix collections
-precincts_fixed <- precincts[is_collection, ] |>
-  st_collection_extract(type = "POLYGON") |>
-  group_by(precinct_id, state_po, total_votes, official_boundary, precinct_geoid) |>
-  summarize(.groups = "drop")
+if (any(is_collection)) {
+  # fix collections
+  precincts_fixed <- precincts[is_collection, ] |>
+    st_collection_extract(type = "POLYGON") |>
+    group_by(precinct_id, state_po, total_votes, official_boundary, precinct_geoid) |>
+    summarize(.groups = "drop")
 
-# combine the correct and fixed rows
-precincts <- bind_rows(
-  precincts[!is_collection, ],
-   precincts_fixed
+  # combine the correct and fixed rows
+  precincts <- bind_rows(
+    precincts[!is_collection, ],
+    precincts_fixed
+  )
+
+  rm(precincts_fixed)
+}
+
+stopifnot(
+  nrow(precincts) == n_precincts,
+  !anyDuplicated(precincts$precinct_id)
 )
 
-stopifnot(!anyDuplicated(precincts$precinct_id))
-
-rm(is_collection, precincts_fixed)
+rm(n_precincts, is_collection)
 
 ```
 
