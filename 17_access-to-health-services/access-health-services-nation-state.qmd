@@ -1,0 +1,470 @@
+---
+title: "Access to Health Services: State and National"
+author: "Manu Alcalá"
+date: "`r format(Sys.time(), '%B %d, %Y %H:%M')`"
+format:
+  html:
+    toc: true
+    code-fold: show
+    embed-resources: true
+---
+
+<style>
+@import url('https://fonts.googleapis.com/css?family=Lato&display=swap');
+</style>
+
+<link rel="stylesheet" href="//fonts.googleapis.com/css?family=Lato" />
+
+```{r rmarkdown-setup, echo = FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+```{r setup}
+options(scipen = 999)
+
+library(urbnthemes)
+library(tidyverse)
+library(haven)
+
+set_urbn_defaults(style = "print")
+
+source(here::here("functions", "testing", "evaluate_final_data.R"))
+```
+
+This program calculates the number of people per primary care physician for the 50 states and DC, and for the nation, from 2014 to 2023. It has the same metric as the county program, `access-health-services-all.qmd`. See section 1 of that program for the background on the data and on who counts as a primary care physician.
+
+The rest of this file is organized as follows:
+
+1. How the state and national approach differs from the county approach
+2. Download and read in data from AHRF
+3. Clean the physician counts
+4. Add up physicians and population by state and for the nation
+5. Construct the ratio
+6. Add data quality flags
+7. Validation
+8. Final evaluation
+9. Save and write out data
+
+## 1. How the state and national approach differs from the county approach
+
+**We add up the county physician counts in the raw AHRF files.** AHRF also publishes State and National files, but they don't have this measure. We checked the 2021-2022, 2022-2023, 2023-2024, 2024-2025, and CY2024 releases. Their physician counts are for all physicians, not primary care physicians, and come from surveys (the American Community Survey and the Bureau of Labor Statistics), not from the AMA Physician Masterfile that we use for counties.
+
+**We use the raw AHRF counts, not our final county file.** The county file is missing some counties that do have physicians in the raw data, or that we can't trust on their own:
+
+* **Connecticut, 2021-2023.** AHRF reports physicians for the 8 old counties, and there is no crosswalk to the 9 planning regions in our population file. This only matters inside the state. The 8 old counties cover the whole state, so Connecticut has a state value in every year.
+* **Valdez-Cordova, AK, 2020.** AHRF reports 11 physicians for this area, which had already split into Chugach and Copper River. The county program drops them because the FIPS code is out of date. The physicians still belong to Alaska, so we keep them here.
+* **Counties with more than 2,000 people and 0 physicians.** The county program treats these zeros as possible reporting errors and sets the ratio to missing. Here they add 0 to the state count, and their residents stay in the state population. If a few of these zeros are wrong, the effect on a state with hundreds of physicians is very small.
+
+## 2. Download and read in data from AHRF
+
+We need four releases to cover 2014-2023, the same four as the county program:
+
+* 2021-2022 for 2014-2020. This is the last release with many years of data in one file.
+* 2022-2023 for 2021
+* 2023-2024 for 2022
+* 2024-2025 for 2023
+
+```{r ahrf-fetch}
+#' Fetch (download + unzip) an AHRF SAS release
+#'
+#' @description
+#' Same helper as in the county program. Downloads the zip file to a temporary
+#' location, unzips it into `data_dir`, and deletes the zip.
+#'
+#' @param url Character. Direct link to the AHRF SAS zip.
+#' @param data_dir Character. Directory to unzip into.
+#'
+#' @return Invisibly returns `data_dir`. Files are written to disk.
+ahrf_fetch <- function(
+  url,
+  data_dir = here::here("17_access-to-health-services", "data")
+) {
+  dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+
+  zip_tmp <- tempfile(fileext = ".zip")
+  utils::download.file(url, destfile = zip_tmp, mode = "wb")
+  utils::unzip(zipfile = zip_tmp, exdir = data_dir, overwrite = TRUE)
+  unlink(zip_tmp)
+
+  invisible(data_dir)
+}
+```
+
+```{r load-ahrf-sas-files}
+# The larger releases can take longer than R's default limit of 60 seconds
+options(timeout = 600)
+
+ahrf_fetch("https://data.hrsa.gov/DataDownload/AHRF/AHRF_2021-2022_SAS.zip")
+ahrf_fetch("https://data.hrsa.gov/DataDownload/AHRF/AHRF_SAS_2022-2023.zip")
+ahrf_fetch("https://data.hrsa.gov/DataDownload/AHRF/AHRF%202023-2024%20SAS.zip")
+ahrf_fetch("https://data.hrsa.gov/DataDownload/AHRF/AHRF_2024-2025_SAS.zip")
+
+data_folder <- here::here("17_access-to-health-services", "data")
+
+ahrf22 <- read_sas(
+  file.path(data_folder, "ahrf2022.sas7bdat"),
+  catalog_encoding = "Latin1"
+)
+
+ahrf23 <- read_sas(
+  file.path(data_folder, "AHRF_SAS_2022-2023", "ahrf2023.sas7bdat"),
+  catalog_encoding = "Latin1"
+)
+
+ahrf24 <- read_sas(
+  file.path(data_folder, "AHRF 2023-2024 SAS", "ahrf2024_feb2025.sas7bdat"),
+  catalog_encoding = "Latin1"
+)
+
+ahrf25 <- read_sas(
+  file.path(data_folder, "NCHWA-2024-2025+AHRF+COUNTY+SAS", "ahrf2025.sas7bdat"),
+  catalog_encoding = "Latin1"
+)
+```
+
+## 3. Clean the physician counts
+
+Each file has one row per county. We keep the FIPS codes and the number of non-federal primary care physicians, without hospital residents, and stack the years into one long table.
+
+```{r clean-ahrf}
+#' Keep the primary care physician count for one year of a newer AHRF file
+#'
+#' @description
+#' From the 2022-2023 release on, the variable has the same name in every file
+#' except for the 2-digit year at the end.
+#'
+#' @param ahrf A data frame read from an AHRF release from 2022-2023 or later.
+#' @param yy Character. The 2-digit year to keep, e.g. "23" for 2023.
+#'
+#' @return A data frame with `year`, `state`, `county`, and `pc_physicians`.
+select_ahrf_year <- function(ahrf, yy) {
+  ahrf |>
+    select(
+      state = fips_st,
+      county = fips_cnty,
+      pc_physicians = all_of(paste0("phys_nf_prim_care_pc_exc_rsdt_", yy))
+    ) |>
+    mutate(year = as.numeric(paste0("20", yy)), .before = state)
+}
+
+# The 2021-2022 file has seven years side by side, with coded variable names.
+# The last two digits of each name are the year.
+physicians_2014_2020 <- ahrf22 |>
+  select(state = f00011, county = f00012, f1467514:f1467520) |>
+  pivot_longer(
+    cols = starts_with("f14675"),
+    names_to = "year",
+    names_prefix = "f14675",
+    values_to = "pc_physicians"
+  ) |>
+  mutate(year = as.numeric(paste0("20", year)))
+
+physicians_county <- bind_rows(
+  physicians_2014_2020,
+  select_ahrf_year(ahrf23, yy = "21"),
+  select_ahrf_year(ahrf24, yy = "22"),
+  select_ahrf_year(ahrf25, yy = "23")
+) |>
+  # Drop the territories (Guam, Puerto Rico, US Virgin Islands). The project
+  # covers the 50 states and DC.
+  filter(!state %in% c("66", "72", "78"))
+
+rm(ahrf22, ahrf23, ahrf24, ahrf25, physicians_2014_2020)
+```
+
+Before we add up the counties, we check that every missing count is for a county that did not exist in that year. If a real county were missing, the state total would be too low and nothing else would tell us.
+
+```{r check-missing-counts}
+# Codes that AHRF lists even though they are not in use in some or all years
+codes_not_in_use <- c(
+  "02001", # not a valid county code
+  "02201", "02232", "02280", # Alaska areas that were split up by 2008
+  "02063", "02066", # Chugach and Copper River, AK: before the 2019 split
+  "02261", # Valdez-Cordova, AK: after the 2019 split
+  "51515", "51560", # Virginia cities that became towns
+  # Connecticut planning regions. The physicians are in the 8 old counties.
+  "09110", "09120", "09130", "09140", "09150", "09160", "09170", "09180", "09190"
+)
+
+missing_counts <- physicians_county |>
+  mutate(geoid = paste0(state, county)) |>
+  filter(is.na(pc_physicians))
+
+stopifnot(all(missing_counts$geoid %in% codes_not_in_use))
+
+# The codes that change over time (Alaska) should have a count under either the
+# old or the new codes in every year, and never both, or we would count twice
+alaska_split <- physicians_county |>
+  filter(state == "02", county %in% c("063", "066", "261"), !is.na(pc_physicians)) |>
+  mutate(codes = if_else(county == "261", "old", "new")) |>
+  distinct(year, codes)
+
+stopifnot(identical(sort(alaska_split$year), as.numeric(2014:2023)))
+
+# Same for Connecticut: all 8 old counties have a count in every year
+connecticut <- physicians_county |>
+  filter(state == "09", !is.na(pc_physicians)) |>
+  count(year)
+
+stopifnot(nrow(connecticut) == 10, all(connecticut$n == 8))
+```
+
+## 4. Add up physicians and population by state and for the nation
+
+The population comes from the project's county population file, as in the county program, so all geographies use the same source. That file is built from the Census Bureau's population estimates (and the 2020 Census for 2020), and its counties cover each whole state.
+
+```{r state-totals}
+population_county <- read_csv(
+  here::here("geographic-crosswalks", "data", "county-populations.csv"),
+  locale = locale(encoding = "Latin1")
+) |>
+  filter(year %in% 2014:2023) |>
+  mutate(
+    state = str_pad(state, 2, pad = "0"),
+    county = str_pad(county, 3, pad = "0")
+  )
+
+stopifnot(!anyNA(population_county$population))
+
+population_state <- population_county |>
+  group_by(year, state) |>
+  summarize(population = sum(population), .groups = "drop")
+
+physicians_state <- physicians_county |>
+  group_by(year, state) |>
+  # The only missing counts are for codes that are not in use (checked above)
+  summarize(pc_physicians = sum(pc_physicians, na.rm = TRUE), .groups = "drop")
+
+# The population file defines our universe, so it goes on the left
+state_data <- population_state |>
+  left_join(physicians_state, by = c("year", "state"))
+
+# 50 states and DC in each of the 10 years, all with physicians
+stopifnot(all(count(state_data, year)$n == 51))
+stopifnot(nrow(state_data) == 510, !anyNA(state_data$pc_physicians))
+
+national_data <- state_data |>
+  group_by(year) |>
+  summarize(
+    population = sum(population),
+    pc_physicians = sum(pc_physicians)
+  )
+```
+
+## 5. Construct the ratio
+
+The ratio is population divided by primary care physicians, rounded to a whole number as in the county file. The county rules for places with 0 physicians don't apply here. The state with the fewest physicians has several hundred.
+
+```{r create-ratio}
+min(state_data$pc_physicians)
+
+state_data <- state_data |>
+  mutate(ratio_population_pc_physician = round(population / pc_physicians))
+
+national_data <- national_data |>
+  mutate(ratio_population_pc_physician = round(population / pc_physicians))
+
+national_data
+```
+
+## 6. Add data quality flags
+
+We use the same rule as the county program. It asks how much the ratio would change if there were one more physician:
+
+* `1` if the ratio changes by less than 20 percent
+* `2` if it changes by 20 to 39 percent
+* `3` if it changes by 40 to 59 percent
+
+The rule catches small counties, where one physician matters a lot. In a state with hundreds of physicians, one more changes the ratio by less than 1 percent, so every state and national value gets a `1`. We still calculate the flag instead of typing in a `1`, so that it responds if the data change.
+
+```{r assign-data-quality}
+#' Assign the quality flag based on the effect of one more physician
+#'
+#' @param population Numeric. Number of people.
+#' @param pc_physicians Numeric. Number of primary care physicians.
+#'
+#' @return Numeric vector of 1, 2, or 3.
+assign_quality <- function(population, pc_physicians) {
+  ratio <- population / pc_physicians
+  ratio_plus1 <- population / (pc_physicians + 1)
+  sensitivity <- abs(ratio_plus1 - ratio) / ratio
+
+  case_when(
+    sensitivity < 0.2 ~ 1,
+    sensitivity < 0.4 ~ 2,
+    sensitivity < 0.6 ~ 3
+  )
+}
+
+state_data <- state_data |>
+  mutate(
+    ratio_population_pc_physician_quality = assign_quality(population, pc_physicians)
+  )
+
+national_data <- national_data |>
+  mutate(
+    ratio_population_pc_physician_quality = assign_quality(population, pc_physicians)
+  )
+
+count(state_data, ratio_population_pc_physician_quality)
+count(national_data, ratio_population_pc_physician_quality)
+```
+
+## 7. Validation
+
+### 7.1 Compare with the county results
+
+The state and national values should agree with our final county file. A population-weighted mean of the county ratios is not the right comparison for this metric. Physicians are in the denominator, so that mean gives too much weight to counties with very few physicians. Instead, we turn each county ratio back into a number of physicians (population divided by the ratio) and add those up.
+
+We expect small differences because the county ratios are rounded. We leave out Connecticut from 2021 on, since the county file has no values for it.
+
+```{r check-county-aggregates}
+county_final <- read_csv(
+  here::here(
+    "17_access-to-health-services",
+    "final",
+    "ratio_pop_pcp_metric_all_county.csv"
+  )
+)
+
+county_implied <- county_final |>
+  # Counties with a ratio of 0 or a missing ratio have no physicians
+  filter(ratio_population_pc_physician > 0) |>
+  left_join(population_county, by = c("year", "state", "county")) |>
+  mutate(physicians_implied = population / ratio_population_pc_physician) |>
+  group_by(year, state) |>
+  summarize(physicians_implied = sum(physicians_implied), .groups = "drop")
+
+county_comparison <- state_data |>
+  filter(year %in% county_final$year) |>
+  filter(!(state == "09" & year >= 2021)) |>
+  left_join(county_implied, by = c("year", "state")) |>
+  mutate(difference = physicians_implied / pc_physicians - 1)
+
+county_comparison |>
+  arrange(desc(abs(difference))) |>
+  select(year, state, pc_physicians, physicians_implied, difference) |>
+  head(5)
+```
+
+The largest gap is Alaska in 2020. It is the 11 physicians in Valdez-Cordova that the county file leaves out (see section 1). All other states are within a small fraction of 1 percent.
+
+```{r assert-county-aggregates}
+stopifnot(!anyNA(county_comparison$difference))
+
+county_comparison |>
+  filter(!(state == "02" & year == 2020)) |>
+  summarize(largest_gap = max(abs(difference))) |>
+  pull(largest_gap) |>
+  (\(gap) stopifnot(gap < 0.005))()
+
+alaska_2020 <- filter(county_comparison, state == "02", year == 2020)
+stopifnot(round(alaska_2020$pc_physicians - alaska_2020$physicians_implied) == 11)
+```
+
+### 7.2 Distribution across states
+
+```{r plot-states}
+state_data |>
+  ggplot(aes(x = factor(year), y = ratio_population_pc_physician)) +
+  geom_boxplot() +
+  geom_point(data = national_data, color = "#fdbf11", size = 3) +
+  scale_y_continuous(limits = c(0, NA)) +
+  labs(
+    title = "People per primary care physician: states (boxes) and the nation (yellow)",
+    x = NULL,
+    y = NULL
+  )
+```
+
+The states with the fewest and the most people per physician in the latest year:
+
+```{r check-extremes}
+state_data |>
+  filter(year == max(year)) |>
+  arrange(ratio_population_pc_physician) |>
+  slice(c(1:5, (n() - 4):n())) |>
+  select(year, state, population, pc_physicians, ratio_population_pc_physician)
+```
+
+### 7.3 Changes from year to year
+
+A state's ratio should move slowly. The years come from four different AHRF releases, so a jump in 2021, 2022, or 2023 could mean that a release counts physicians differently.
+
+```{r check-changes}
+state_changes <- state_data |>
+  group_by(state) |>
+  arrange(year, .by_group = TRUE) |>
+  mutate(
+    change = ratio_population_pc_physician / lag(ratio_population_pc_physician) - 1
+  ) |>
+  ungroup() |>
+  filter(!is.na(change))
+
+state_changes |>
+  group_by(year) |>
+  summarize(
+    lowest = min(change),
+    median = median(change),
+    highest = max(change)
+  )
+
+# The largest single change
+state_changes |>
+  slice_max(abs(change), n = 1) |>
+  select(year, state, pc_physicians, ratio_population_pc_physician, change)
+
+stopifnot(all(abs(state_changes$change) < 0.10))
+```
+
+## 8. Final evaluation
+
+State files have the columns `year` and `state`. National files have only `year`.
+
+```{r final-data}
+final_state <- state_data |>
+  select(
+    year,
+    state,
+    ratio_population_pc_physician,
+    ratio_population_pc_physician_quality
+  ) |>
+  arrange(year, state)
+
+final_national <- national_data |>
+  select(
+    year,
+    ratio_population_pc_physician,
+    ratio_population_pc_physician_quality
+  ) |>
+  arrange(year)
+```
+
+```{r evaluate-final-data}
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_ratio_population_pc_physician_overall_state.csv",
+  data = final_state,
+  geography = "state",
+  subgroups = FALSE,
+  confidence_intervals = FALSE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_ratio_population_pc_physician_overall_national.csv",
+  data = final_national,
+  geography = "national",
+  subgroups = FALSE,
+  confidence_intervals = FALSE
+)
+```
+
+## 9. Save and write out data
+
+The file names follow the county file, with `state` or `national` in place of `county`.
+
+```{r write-data}
+final_folder <- here::here("17_access-to-health-services", "final")
+
+write_csv(final_state, file.path(final_folder, "ratio_pop_pcp_metric_all_state.csv"))
+write_csv(final_national, file.path(final_folder, "ratio_pop_pcp_metric_all_national.csv"))
+```
