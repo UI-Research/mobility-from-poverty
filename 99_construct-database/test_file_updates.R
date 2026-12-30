@@ -263,10 +263,10 @@ read_csv("01_employment-opportunities/data/final/metrics_employment_county_gende
 
 ## Living wage
 
-read_csv("02_jobs-paying-living-wages/living_wage_county_all_longitudinal.csv") |>
+read_csv("02_jobs-paying-living-wages/data/final/living_wage_county_all_longitudinal.csv") |>
   evaluate_input_data(confidence_intervals = FALSE)
 
-read_csv("02_jobs-paying-living-wages/living_wage_county_industry_longitudinal.csv") |>
+read_csv("02_jobs-paying-living-wages/data/final/living_wage_county_industry_longitudinal.csv") |>
   evaluate_input_data(confidence_intervals = FALSE, subgroups = c("Goods Producing", "Public Administration",
                                                                   "Trade, Transit, Utilities", "Information Services",
                                                                   "Professional Services", "Education and Health", 
