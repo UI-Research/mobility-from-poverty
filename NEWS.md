@@ -1,3 +1,15 @@
+## v2026.03
+
+- Regenerate the PUMA-to-county and PUMA-to-place crosswalks, fixing issues with the 2014 5-year crosswalk, Alaska geographies, and Doña Ana County naming, and re-render the employment and mobility metrics affected by these fixes (#612, #615).
+- Add predictor-notes.md documentation for all 24 predictors and combine them into a single reference file (#614).
+- Update school economic diversity to MEPS 2.0 data and adjust the quality measure for large district shifts (#646).
+- Update air toxicity metric with 2020 data and a methodology change to use cancer risk only (#513).
+- Add 2025 data for jobs paying a living wage (#640).
+- Add 2023 data for the population per primary care physician (#643).
+- Update debt in collections with new 2026 data (#641).
+- Update the homeless student metric with 2023 school year data and restructure the underlying data files (#642).
+- Add four new data quality checks and place-level technical specification rows (#597).
+
 ## v2026.02
 
 - Update the repository structure to use numbered predictors instead of numbered domains (#595).
