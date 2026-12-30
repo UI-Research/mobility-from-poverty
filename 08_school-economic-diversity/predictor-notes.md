@@ -7,6 +7,8 @@ variables: [share_meps20_black, share_meps20_black_quality, share_meps20_hispani
 geographies:
   county: 2014-2022
   place: 2014-2022
+  state: 2014-2022
+  national: 2014-2022
 subgroups: [race-ethnicity]
 confidence_intervals: false
 code:
@@ -15,6 +17,8 @@ code:
 final_files:
   - data/final/meps_county_2014-2022.csv
   - data/final/meps_place_2014-2022.csv
+  - data/final/meps_state_2014-2022.csv
+  - data/final/meps_national_2014-2022.csv
 sources:
   - name: Common Core of Data (CCD), school enrollment by race and ethnicity (grade 99, all grades)
     provider: National Center for Education Statistics (NCES), via the Urban Institute Education Data Portal
@@ -33,8 +37,8 @@ sources:
     url: https://www.urban.org/research/publication/model-estimates-poverty-schools
 crosswalks: [geographic-crosswalks/data/county-populations.csv, geographic-crosswalks/data/place-populations.csv]
 last_updated:
-  date: 2026-11-04
-  by: Manu Alcalá
+  date: 2026-12-30
+  by: Manuel Alcalá Kovalski
 ---
 
 ## Summary
@@ -49,6 +53,7 @@ Share of Black, Hispanic, and White students in the county or city who attend a 
 - **Year**: `year` is the fall of the school year, and MEPS and CCD are matched by school and year, so `2014` uses 2014–15 enrollment and 2014–15 MEPS.
 - **Counties**: each school is assigned to the county in its CCD directory record.
 - **Cities**: each school is assigned to the city named in its CCD directory record (`city_location`), matched to the place name and state, not to the place boundary. Place names are standardized for the match by dropping suffixes such as "city" and "town" and by renaming 10 consolidated or differently spelled cities by hand (for example, "Louisville/Jefferson County metro government (balance)" to "Louisville").
+- **State and national**: students are added up from the same schools as the counties, instead of averaging county shares, so larger counties count more. A school's state comes from its county code, not from the agency that runs it, so Bureau of Indian Education schools count in the state where they are. Territories are excluded because their schools have no MEPS value and would lower the national share. Schools without enrollment by race are skipped, so one of them doesn't make its state missing.
 
 ## Data quality flag
 Based on the group's total enrollment in the county or city:
@@ -62,6 +67,8 @@ County file (28,282 rows):
 - White: 27,946 are `1`, 170 are `2`, and 127 are `3`
 
 City file (4,370 rows): all but 18 Black, 3 Hispanic, and 3 White values are `1`.
+
+State and national files: same cutoffs. Every value is `1`.
 
 ## Missing values
 County file:
@@ -77,6 +84,8 @@ City file, all three variables missing:
 - South Fulton, GA (1372122): 2018–2022 (and not in the file for 2014–2017, so those years have 485 rows)
 - St. Paul, MN (2758000): 2021–2022
 - 2015 only: all 15 Illinois cities, plus Charleston and North Charleston, SC (4513330, 4550875). 2015 has 22 missing cities, compared with 3–5 in other years.
+
+State and national files: no missing values.
 
 ## Comparability across years
 - `year` is the fall of the school year: 2014 is the 2014–15 school year and 2022 is 2022–23.
