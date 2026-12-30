@@ -726,52 +726,77 @@ In this section, we:
 
 -   Crosswalk the AMI thresholds to our geographies of interest
 
-HUD spreadsheets already saved in `11_housing-affordability/data/temp` are reused.
-If HUD blocks an automated download, open the reported URL in a browser and save
-the spreadsheet in that folder with its original filename, then rerun the document.
+The original HUD spreadsheets for 2014-2019 and 2021-2024 are stored in Box at
+`Box/Data/UMI Raw Data/Metrics_2026_round/11_housing-affordability/hud-income-limits`.
+Project rules require downloading these files from Box manually; this document
+does not access Box automatically.
+
+Before rendering, download the entire `hud-income-limits` folder from Box,
+including `sources.csv`, and place it in `11_housing-affordability/data/raw/`.
+The resulting local folder, `11_housing-affordability/data/raw/hud-income-limits`,
+is excluded from Git.
+
+As of December 2026, HUD's web-security controls block direct automated downloads
+from R and command-line clients, returning an HTTP 202 response with an empty body
+instead of the spreadsheet. The archived files were obtained from HUD through a
+browser. Repeated direct-download attempts are not a reliable update process.
+
+To add a future year:
+
+1.  Open [HUD's Income Limits page](https://www.huduser.gov/portal/datasets/il.html)
+in a browser and obtain the original national Section 8 income-limit spreadsheet
+for that year. Browser-assisted retrieval is a source-maintenance step, not
+part of rendering this document.
+2.  Save the unmodified spreadsheet in
+`11_housing-affordability/data/raw/hud-income-limits`. Confirm that it is a
+readable Excel workbook containing the expected geography identifiers and
+four-person household income limits (`eli_4`, `l50_4`, and `l80_4`).
+3.  Add a row to `sources.csv` with the year, filename, original HUD download URL,
+retrieval date, and MD5 checksum (calculated using `tools::md5sum()`).
+4.  Extend the year parameters and validation in Step 0, and check whether HUD
+changed any column names that require updates to the import function.
+5.  Run the import and quality checks, then upload the updated spreadsheet and
+manifest to the Box folder. Commit only the related code and documentation changes,
+not the raw inputs. Users of a fresh checkout must manually download the folder
+from Box before rendering.
+
 
 ```{r}
 # Access via https://www.huduser.gov/portal/datasets/il.html#data_2022
-income_limits_urls_1 = c(
-  "https://www.huduser.gov/portal/datasets/il/il14/Poverty.xls",
-  "https://www.huduser.gov/portal/datasets/il/il15/Section8_Rev.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il16/Section8-FY16.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il17/Section8-FY17.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il18/Section8-FY18.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il19/Section8-FY19.xlsx",
-# we don't produce 2020-based estimates due to data quality limitations for ACS data
-# "https://www.huduser.gov/portal/datasets/il/il21/Section8-FY20.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il21/Section8-FY21.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il22/Section8-FY22.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il23/Section8-FY23.xlsx",
-  "https://www.huduser.gov/portal/datasets/il/il23/Section8-FY24.xlsx")
+income_limits_path = here("11_housing-affordability", "data", "raw", "hud-income-limits")
 
-income_limits_urls = tibble(
-    urls = income_limits_urls_1,
-    url_years = c(2014:2019, 2021:2024)) %>%
-  filter(url_years %in% years)
+if (!file.exists(here(income_limits_path, "sources.csv"))) {
+  stop(
+    "Missing HUD source manifest. Manually download the hud-income-limits folder ",
+    "from Box to ", income_limits_path, ", including sources.csv. See Step 3 for the Box location.",
+    call. = FALSE)
+}
 
-download_hud_income_limits = function(year, url) {
-  filename = str_split(url, "/") %>% .[[1]] %>% .[[length(.)]]
-  filepath = here(temporary_data_path, filename)
+income_limits_sources = read_csv(
+    here(income_limits_path, "sources.csv"),
+    col_types = cols(year = col_integer(), .default = col_character())) %>%
+  filter(year %in% years)
 
-  if (!file.exists(filepath) || file.size(filepath) == 0) {
-    download_status = download.file(url = url, destfile = filepath, mode = "wb")
+if (!setequal(income_limits_sources$year, years) || anyDuplicated(income_limits_sources$year)) {
+  stop("The HUD source manifest must contain exactly one file for each requested year.", call. = FALSE)
+}
 
-    if (download_status != 0 || !file.exists(filepath) || file.size(filepath) == 0) {
-      stop(
-        "HUD spreadsheet download failed for ", year, ". ",
-        "Open ", url, " in a browser, save the spreadsheet as ", filepath,
-        ", then rerun the document.",
-        call. = FALSE)
-    }
+import_hud_income_limits = function(year, filename, md5) {
+  filepath = here(income_limits_path, filename)
+
+  if (!file.exists(filepath)) {
+    stop("Missing HUD source file: ", filepath, ". Manually restore it from Box.", call. = FALSE)
+  }
+
+  if (!identical(unname(tools::md5sum(filepath)), md5)) {
+    stop("HUD source checksum mismatch: ", filepath, ". Manually restore the original spreadsheet from Box.", call. = FALSE)
   }
 
   # Import the data file as a dataframe
   fmr_income_limits = readxl::read_excel(path = filepath) %>%
     janitor::clean_names() %>%
-    ## the name for the fips variable changes in the 2023 data
-    {if (year == 2023) rename(., fips2010 = fips) else (.)} %>%
+    ## the name for the fips variable changes starting in the 2023 data
+    {if (year >= 2023) rename(., fips2010 = fips) else (.)} %>%
     #rename_with(.cols = everything(), .fn = ~ .x %>% str_replace_all(c("eli" = "l30", "^l" = "level_"))) %>%
     transmute(
       year = year,
@@ -792,10 +817,10 @@ download_hud_income_limits = function(year, url) {
   return(fmr_income_limits)
 }
 
-# download and combine income limits data into one file
-fmr_income_limits_1 = map2_dfr(
-    years, income_limits_urls$urls, 
-    download_hud_income_limits)
+# import and combine income limits data into one file
+fmr_income_limits_1 = pmap_dfr(
+    income_limits_sources %>% select(year, filename, md5),
+    import_hud_income_limits)
 ```
 
 Income limits are specified at one of two geographies: the county (mostly), or the sub-county (in some areas in New England). We need to translate the income limits to our geography of interest (either the county-level or the place-level). We do this as follows:
@@ -1345,6 +1370,19 @@ if (geography == "county") {
 The final dataset, including all subgroups, meets all the assertions contained in `evaluate_final_data.R`.
 
 ```{r}
+test_that("HUD source imports reject missing or changed spreadsheets", {
+  expect_error(
+    import_hud_income_limits(2014, "missing.xls", ""),
+    "Missing HUD source file",
+    fixed = TRUE)
+  expect_error(
+    import_hud_income_limits(2014, "Poverty.xls", ""),
+    "HUD source checksum mismatch",
+    fixed = TRUE)
+})
+```
+
+```{r}
 ## we modify the expectations form to contain the same years for which we're running
 ## this script:
 data_form_paths = list.files(
@@ -1399,6 +1437,8 @@ if (geography == "county") {
 ***Geographic Universe Alignment***
 
 The counts of distinct geographies (places/counties) align with expected counts for each geography for each year.
+The county population listing includes the historical Connecticut counties, so no
+additional Connecticut count adjustment is needed.
 
 ```{r}
 population_listing1 = read_csv(here("geographic-crosswalks", "data", paste0(geography, "-populations.csv"))) %>%
@@ -1429,26 +1469,18 @@ if (geography == "county") {
   population_listing = population_listing1 
   }
 
-warning("This geography universe listing is modified here because, at the time
-        of writing, it had not been updated to include the eight CT county-equivalents
-        that were used in years preceding 2022 (except that in 2014, it does reflect these counties. 
-        However, in future updates, the original universe file should be updated, and this manual modification should be removed.")
-
 geography_universe = population_listing %>%
   group_by(year) %>%
   summarize(geography_count = n_distinct(geoid)) %>%
-  {if (geography == "county") 
+  {if (geography == "place")
     mutate(.,
-      geography_count = case_when(
-        year < 2022 & year > 2014 ~ geography_count + 8,
-        TRUE ~ geography_count)) 
-    else mutate(.,
       ## we don't have a valid crosswalk for South Fulton, GA for 2018-2021
       ## accordingly, we intentionally don't produce estimates for this geography
       ## during those years
       geography_count = case_when(
         year %in% c(2018:2021) ~ geography_count - 1,
-        TRUE ~ geography_count))}
+        TRUE ~ geography_count))
+    else .}
 
 test_that(
   "Counts of places/counties are correct for each year", {
