@@ -7,6 +7,8 @@ variables: [count_membership_associations_per_10k, count_membership_associations
 geographies:
   county: 2014-2023 (associations), 2022 (economic connectedness)
   place: 2014-2023 (associations), 2022 (economic connectedness)
+  state: 2014-2023 (associations only)
+  national: 2014-2023 (associations only)
 subgroups: []
 confidence_intervals: true
 code:
@@ -17,6 +19,8 @@ code:
 final_files:
   - final/social_associations_all_county.csv
   - final/social_associations_all_city.csv
+  - final/social_associations_all_state.csv
+  - final/social_associations_all_national.csv
   - final/economic_connectedness_version2025_county_2022.csv
   - final/economic_connectedness_version2025_place_2022.csv
 sources:
@@ -35,8 +39,8 @@ crosswalks:
   - geographic-crosswalks/data/place-populations.csv
   - geographic-crosswalks/data/2010_ZCTA_2021_Census_Places_Crosswalk.csv
 last_updated:
-  date: 2026-11-09
-  by: Manu Alcalá
+  date: 2026-12-30
+  by: Manuel Alcalá Kovalski
 ---
 
 ## Summary
@@ -49,10 +53,10 @@ Two metrics.
 Membership associations:
 
 - **Numerator**: establishments (`ESTAB`) in the 10 North American Industry Classification System (NAICS) codes County Health Rankings uses (813410, 713950, 713910, 713940, 711211, 813110, 813940, 813930, 813910, 813920). Codes come from NAICS 2012 for 2014–2016 and NAICS 2017 from 2017 on. The measure counts establishments, not members or participants.
-- **Sources by geography**: counties use County Business Patterns (CBP) county counts. Cities use ZIP code counts, from ZIP Code Business Patterns (ZBP) for 2014–2018 and CBP ZIP code data for 2019–2023.
+- **Sources by geography**: states and the nation use CBP state and national counts, not the sum of counties, because county sums miss the cells CBP doesn't publish. Counties use County Business Patterns (CBP) county counts. Cities use ZIP code counts, from ZIP Code Business Patterns (ZBP) for 2014–2018 and CBP ZIP code data for 2019–2023.
 - **Denominator**: population from the project's county and place population files (Census Bureau Population Estimates Program and decennial census counts), for the same year. The rate is establishments / (population / 10,000), rounded to one decimal place as County Health Rankings does.
 - **City allocation**: each ZIP code is treated as its ZIP Code Tabulation Area (ZCTA). Its establishment count is allocated to places with the GeoCorr ZCTA-to-place allocation factor, which is based on population, and summed by place.
-- **Publication rules**: from reference year 2017, CBP publishes an industry cell only when it has three or more establishments ([CBP methodology](https://www.census.gov/programs-surveys/cbp/technical-documentation/methodology.html)), so a county or ZIP code with one or two establishments in a code counts 0 for that code from 2017 on. A county with no published establishments in any of the 10 codes is missing, not 0.
+- **Publication rules**: from reference year 2017, CBP publishes an industry cell only when it has three or more establishments ([CBP methodology](https://www.census.gov/programs-surveys/cbp/technical-documentation/methodology.html)), so a county or ZIP code with one or two establishments in a code counts 0 for that code from 2017 on. A county with no published establishments in any of the 10 codes is missing, not 0. State and national cells are rarely that small.
 
 Economic connectedness:
 
@@ -65,6 +69,7 @@ Economic connectedness:
 Membership associations:
 
 - **County**: `1` whenever there's a value, `NA` otherwise. 30,322 rows are `1` and 1,104 are `NA`.
+- **State and national**: `1` whenever there's a value, like the counties. All rows are `1`.
 - **City**: based on how well ZCTAs fit the place, using the same rule as `geographic-crosswalks/generate_puma_county_crosswalks.qmd`. For each place, `sum_products` is the sum over ZCTAs of (share of the ZCTA in the place × share of the place in the ZCTA). `1`: 0.75 or more; `2`: 0.35 to 0.75; `3`: below 0.35. 4,850 rows are `1` and 6 are `2` (South Fulton, GA, 2018–2023); none are `3`.
 
 Economic connectedness:
@@ -80,6 +85,8 @@ Membership associations, county file (3,142 rows a year in 2014–2019, 3,143 in
 - Chugach and Copper River, AK (02063, 02066): 2020–2021. They have values from 2022.
 - In 2023, the states with the most missing counties are Texas (22), Nebraska (15), Montana (13), Utah (12), and Alaska (12).
 
+Membership associations, state and national files: no missing values.
+
 Membership associations, city file: no missing values (485 places a year in 2014–2017 and 486 from 2018).
 
 Economic connectedness:
@@ -88,7 +95,7 @@ Economic connectedness:
 - City: none missing (486 places).
 
 ## Comparability across years
-- Membership associations: 2014–2016 and 2017–2023 aren't comparable because of the 2017 CBP publication change (see Methodology). The NAICS vintage also changes from 2012 to 2017 in 2017; the .qmd says the 10 codes mean the same thing in both.
+- Membership associations: 2014–2016 and 2017–2023 aren't comparable because of the 2017 CBP publication change (see Methodology). The change mostly affects small counties, and state and national values don't drop in 2017 the way the county average does. The NAICS vintage also changes from 2012 to 2017 in 2017; the .qmd says the 10 codes mean the same thing in both.
 - City membership associations come from ZBP for 2014–2018 and CBP ZIP code data for 2019–2023.
 - Connecticut: the county file has the 8 old counties through 2021 and the 9 planning regions in 2022–2023, all with values.
 - Economic connectedness is a single cross-section (2022 release), so there's no change over time to compare.
