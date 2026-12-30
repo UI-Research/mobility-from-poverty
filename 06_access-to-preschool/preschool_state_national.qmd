@@ -1,0 +1,328 @@
+---
+title: "Access to pre-kindergarten Predictor, State and National"
+author: "Rob Pitingolo"
+date: today
+format:
+  html:
+    toc: true
+    toc_float: true
+    embed-resources: true
+    code-fold: show
+execute:
+  warning: false
+editor_options:
+  chunk_output_type: console
+---
+
+*Program for the creation of the Access to Pre-Kindergarten Upward Mobility Predictor at the State and National levels*
+
+ACS Code: Initially written by Tina Chelidze and updated by JP Walsh 2025.
+Primary data are derived from the IPUMS API, based on processes developed by
+Paul Johnson and Kevin Werner in SAS.
+
+This program calculates the county template's five-year ACS samples for 2014,
+2016, 2018, 2021, and 2023, then writes longitudinal state and national
+files. Update `existing_years` below when the longitudinal series changes.
+Each run replaces the final files with results for the years in that list.
+
+*User note:* This program depends on extracts from the IPUMS ACS API. Update
+the extract dates below if the extracts are changed. Internal users accessing
+AWS must configure their credentials in the environment. The ACS microdata are
+large and may require a server with significant computing power.
+
+## Housekeeping
+
+```{r, results='hide'}
+library(tidyverse)
+library(ipumsr)
+library(srvyr)
+
+# Set an IPUMS API key locally if needed; do not commit it.
+s3_dir <- "metric_name/data/acs"
+my_bucket <- "mobility-from-poverty-test"
+
+source(here::here("functions", "API", "extract_ipums_aws.R"))
+source(here::here("functions", "API", "ipums_repwt_pre-k_aws.R"))
+```
+
+```{r}
+ipums_extract_date <- "02_28_25"
+ipums_repwt_extract_date <- "02_28_25"
+existing_years <- c("2014", "2016", "2018", "2021", "2023")
+```
+
+## Person-level data and replicate weights
+
+Read the same five-year ACS person-level and replicate-weight extracts used by
+the county template. The replicate-weight extract is limited to children aged
+three and four.
+
+```{r}
+#| label: read-preschool-data
+read_preschool_data <- function(year) {
+  acs_surveys <- list(paste0("us", year, "c"))
+  acs <- extract_ipums_aws(
+    extract_name = paste0("umf_data_", year, "_5year_acs"),
+    extract_date = ipums_extract_date,
+    extract_description = paste0(
+      "Microdata pull for Access to Pre-K Metric Predictors. American Community Survey",
+      year, " (5-year)."
+    ),
+    survey = acs_surveys
+  )
+
+  repwts <- ipums_repwt_pre_k_aws(
+    extract_name = paste0("preschool_replicate_weights_", year),
+    extract_date = ipums_repwt_extract_date,
+    extract_description = paste0(
+      "Person replicate weights for Access to Preschool Metric Predictors. American Community Survey,",
+      year, " (5-year)."
+    ),
+    survey = acs_surveys
+  ) %>%
+    select(-cbserial, -cbpernum)
+
+  acs_age <- acs %>% filter(age %in% c(3, 4))
+  rm(acs)
+  repwts_person <- repwts %>% select(-sample)
+  rm(repwts)
+
+  acs_combined <- full_join(acs_age, repwts_person, by = "unique_person_id")
+  stopifnot(nrow(acs_combined) == nrow(acs_age))
+  stopifnot(nrow(acs_combined) == nrow(repwts_person))
+  stopifnot(all(map_dbl(acs_combined, ~ sum(is.na(.x))) == 0))
+  stopifnot(all(acs_combined$age %in% c(3, 4)))
+  stopifnot(all(acs_combined$vacancy == "0"))
+  stopifnot(nrow(acs_combined) > 0, all(acs_combined$year == as.integer(year)))
+
+  acs_combined
+}
+```
+
+## Prepare the preschool population
+
+As in the county template, retain children attending nursery school/preschool,
+kindergarten, or with an N/A grade. Treat N/A as not attending school and
+include households and group quarters. Children attending kindergarten remain
+in the denominator but are not counted as attending preschool.
+
+Race/ethnicity and household income categories match the county template.
+Missing household income is excluded from income subgroup estimates only.
+The national population consists of the 50 states and DC, excluding Puerto
+Rico. State and national estimates use the original person and replicate
+weights: no PUMA-to-county allocation is needed.
+
+```{r}
+state_fips <- sprintf("%02d", c(
+  1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21,
+  22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+  38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56
+))
+
+prepare_preschool_data <- function(acs_combined) {
+  acs_clean <- acs_combined %>%
+    mutate(
+      statefip = sprintf("%02d", as.integer(statefip)),
+      grade_attending = as_factor(gradeatt),
+      subgroup_race = case_when(
+        hispan != "Not Hispanic" ~ "Hispanic",
+        race == "White" ~ "White, Non-Hispanic",
+        race == "Black/African American" ~ "Black, Non-Hispanic",
+        !race %in% c("Black/African American", "White") ~ "Other Races and Ethnicities"
+      ),
+      household_income = if_else(hhincome == 9999999, NA_integer_, as.integer(hhincome)),
+      subgroup_income = case_when(
+        household_income >= 50000 ~ "$50,000 or More",
+        household_income < 50000 ~ "Less than $50,000",
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    filter(
+      statefip %in% state_fips,
+      grade_attending %in% c("Nursery school/preschool", "N/A", "Kindergarten")
+    ) %>%
+    mutate(preschool = grade_attending == "Nursery school/preschool")
+
+  stopifnot(nrow(acs_clean) > 0)
+  stopifnot(!anyNA(acs_clean$grade_attending))
+  stopifnot(!anyNA(acs_clean$vacancy))
+  acs_clean
+}
+```
+
+## Calculate state and national metrics
+
+Calculate the weighted preschool share and 95% confidence intervals using the
+same 80 JK1 replicate weights and scaling as the county template. At these
+geographies each person is assigned directly, so the effective sample is the
+number of records. Suppress estimates with fewer than 30 records in the
+geography and subgroup, and retain suppressed rows with missing estimates.
+
+The quality flag is 1 for unsuppressed estimates because no geographic
+allocation is required; it is missing when an estimate is suppressed.
+National estimates are calculated from the pooled person-level records, not
+from an average of state estimates.
+
+```{r}
+#| label: calculate-metrics
+calculate_preschool <- function(.data, geography, subgroup_type = "all") {
+  stopifnot(geography %in% c("state", "national"))
+  stopifnot(subgroup_type %in% c("all", "race-ethnicity", "income"))
+
+  subgroup_values <- switch(
+    subgroup_type,
+    all = "All",
+    `race-ethnicity` = c(
+      "Black, Non-Hispanic", "Hispanic", "Other Races and Ethnicities",
+      "White, Non-Hispanic"
+    ),
+    income = c("Less than $50,000", "$50,000 or More")
+  )
+
+  data <- .data %>%
+    mutate(subgroup = switch(
+      subgroup_type,
+      all = rep("All", n()),
+      `race-ethnicity` = subgroup_race,
+      income = subgroup_income
+    )) %>%
+    filter(!is.na(subgroup))
+
+  geography_columns <- if (geography == "state") c("year", "statefip") else "year"
+  group_columns <- c(geography_columns, "subgroup")
+  rows <- .data %>%
+    distinct(across(all_of(geography_columns))) %>%
+    tidyr::crossing(subgroup = subgroup_values)
+
+  eligible <- data %>%
+    group_by(across(all_of(group_columns))) %>%
+    mutate(effective_sample = n()) %>%
+    ungroup() %>%
+    filter(effective_sample >= 30)
+
+  if (nrow(eligible) > 0) {
+    estimates <- eligible %>%
+      as_survey_rep(
+        weights = perwt,
+        repweights = matches("^repwtp[0-9]+$"),
+        type = "JK1",
+        scale = 4 / 80,
+        rscales = rep(1, 80),
+        mse = TRUE
+      ) %>%
+      group_by(across(all_of(group_columns))) %>%
+      summarise(
+        share_in_preschool = survey_mean(preschool, vartype = "ci"),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        share_in_preschool_lb = pmax(share_in_preschool_low, 0),
+        share_in_preschool_ub = pmin(share_in_preschool_upp, 1)
+      ) %>%
+      select(-share_in_preschool_low, -share_in_preschool_upp)
+    rows <- left_join(rows, estimates, by = group_columns)
+  } else {
+    rows <- rows %>%
+      mutate(
+        share_in_preschool = NA_real_,
+        share_in_preschool_lb = NA_real_,
+        share_in_preschool_ub = NA_real_
+      )
+  }
+
+  rows %>%
+    mutate(
+      subgroup_type = subgroup_type,
+      share_in_preschool_quality = if_else(is.na(share_in_preschool), NA_real_, 1)
+    ) %>%
+    arrange(across(all_of(group_columns)))
+}
+```
+
+```{r}
+#| label: calculate-year
+calculate_year <- function(year) {
+  acs_clean <- prepare_preschool_data(read_preschool_data(year))
+  list(
+    state_all = calculate_preschool(acs_clean, "state"),
+    state_race = calculate_preschool(acs_clean, "state", "race-ethnicity"),
+    state_income = calculate_preschool(acs_clean, "state", "income"),
+    national_all = calculate_preschool(acs_clean, "national"),
+    national_race = calculate_preschool(acs_clean, "national", "race-ethnicity"),
+    national_income = calculate_preschool(acs_clean, "national", "income")
+  )
+}
+```
+
+Process one year at a time so that only the annual results, rather than all
+years of person-level records, are retained in memory.
+
+```{r}
+stopifnot(length(existing_years) > 0, !anyDuplicated(existing_years))
+stopifnot(all(grepl("^[0-9]{4}$", existing_years)))
+annual_results <- map(existing_years, calculate_year)
+```
+
+## Export longitudinal files
+
+The overall files contain one estimate per geography and year. As in the
+county files, each subgroup file includes both the overall estimate and its
+race/ethnicity or income subgroup estimates. State FIPS codes are preserved
+as two-character strings. National files have no state column.
+
+```{r}
+#| label: export-functions
+format_preschool_output <- function(overall, subgroup = NULL) {
+  if (is.null(subgroup)) {
+    result <- overall %>% select(-subgroup_type, -subgroup)
+  } else {
+    result <- bind_rows(overall, subgroup)
+  }
+
+  if ("statefip" %in% names(result)) {
+    result <- result %>% rename(state = statefip)
+  }
+
+  result %>%
+    select(
+      year, any_of("state"), any_of(c("subgroup_type", "subgroup")),
+      share_in_preschool, share_in_preschool_lb, share_in_preschool_ub,
+      share_in_preschool_quality
+    ) %>%
+    arrange(across(any_of(c("year", "state", "subgroup_type", "subgroup"))))
+}
+
+write_preschool_files <- function(annual_results, output_dir) {
+  combine <- function(name) map_dfr(annual_results, name)
+  state_all <- combine("state_all")
+  national_all <- combine("national_all")
+
+  outputs <- list(
+    metrics_preschool_state_all_longitudinal.csv =
+      format_preschool_output(state_all),
+    `metrics_preschool_state_race-ethnicity_longitudinal.csv` =
+      format_preschool_output(state_all, combine("state_race")),
+    metrics_preschool_state_income_longitudinal.csv =
+      format_preschool_output(state_all, combine("state_income")),
+    metrics_preschool_national_all_longitudinal.csv =
+      format_preschool_output(national_all),
+    `metrics_preschool_national_race-ethnicity_longitudinal.csv` =
+      format_preschool_output(national_all, combine("national_race")),
+    metrics_preschool_national_income_longitudinal.csv =
+      format_preschool_output(national_all, combine("national_income"))
+  )
+
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE)
+  }
+  stopifnot(dir.exists(output_dir))
+  iwalk(outputs, ~ write_csv(.x, file.path(output_dir, .y)))
+}
+```
+
+```{r}
+write_preschool_files(
+  annual_results,
+  here::here("06_access-to-preschool", "data", "final")
+)
+```
