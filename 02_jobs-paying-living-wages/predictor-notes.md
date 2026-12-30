@@ -7,6 +7,8 @@ variables: [ratio_living_wage, ratio_living_wage_quality]
 geographies:
   county: 2014-2025
   place: none
+  state: 2014-2025
+  national: 2014-2025
 subgroups: [industry]
 confidence_intervals: false
 code:
@@ -15,8 +17,12 @@ code:
 final_files:
   - data/final/living_wage_county_all_longitudinal.csv
   - data/final/living_wage_county_industry_longitudinal.csv
+  - data/final/living_wage_state_all_longitudinal.csv
+  - data/final/living_wage_state_industry_longitudinal.csv
+  - data/final/living_wage_national_all_longitudinal.csv
+  - data/final/living_wage_national_industry_longitudinal.csv
 sources:
-  - name: Quarterly Census of Employment and Wages (QCEW), county high-level files
+  - name: Quarterly Census of Employment and Wages (QCEW), county high-level files (they also have the state and national rows)
     provider: Bureau of Labor Statistics (BLS)
     vintage: 2014-2025 annual averages
     access: downloaded in code
@@ -33,8 +39,8 @@ sources:
     url: https://www.bls.gov/regions/mid-atlantic/data/consumerpriceindexannualandsemiannual_table.htm
 crosswalks: [geographic-crosswalks/data/county-populations.csv]
 last_updated:
-  date: 2026-12-29
-  by: Manu Alcalá
+  date: 2026-12-30
+  by: Manuel Alcalá Kovalski
 ---
 
 ## Summary
@@ -59,6 +65,8 @@ Average weekly wage of jobs in the county, from the Quarterly Census of Employme
   - Leisure and Other: `1026` (leisure and hospitality) and `1027` (other services)
   - Public Administration: all jobs at federal, state, and local government employers (QCEW [ownership codes](https://www.bls.gov/cew/classifications/ownerships/ownership-titles.htm) 1–3), not the QCEW public administration supersector
 - **Combined groups**: for groups built from more than one code, the weekly wage is the simple average of the codes' weekly wages, and establishment counts are summed.
+- **State and national pay**: comes from the state and national rows of the QCEW files, not from adding up counties, so it includes jobs in counties where BLS withholds wages. The combined groups use the same simple average as the counties. If BLS withholds one of the codes, the group is missing.
+- **State and national living wage**: LWI only delivers county values. The state value is the average of its counties, weighted by population, and the national value is the average of the states, weighted by population. Connecticut's old counties keep their 2021 population as weights from 2022 on.
 
 ## Data quality flag
 - `1`: annual average establishment count is 30 or more
@@ -66,6 +74,7 @@ Average weekly wage of jobs in the county, from the Quarterly Census of Employme
 - `2` is never assigned.
 - Missing when the ratio is missing
 - All file: 37,509 rows are `1` and 146 are `3`. Industry file: 228,776 are `1` and 49,121 are `3` (18 percent).
+- State and national files: same rule. Every state has far more than 30 establishments in every group, so every value is `1`.
 
 ## Missing values
 Most missing industry values are counties where BLS withholds wages to protect confidentiality.
@@ -86,6 +95,8 @@ Industry file, counties missing per year:
 - Education and Health: 107–169 a year through 2024, 219 in 2025
 - Goods Producing: 24–36 a year through 2024, 95 in 2025
 - Trade, Transit, Utilities: 8–24 a year through 2024, 41 in 2025
+
+State and national files: only the state industry file has missing values, because BLS withholds the wages. There are 38 of 4,896 rows: 5 in 2024 (all Information Services) and 33 in 2025 (21 of them Information Services). Connecticut has an overall state value in every year.
 
 ## Comparability across years
 - The 2024 living wage comes from a different LWI product (the Benchmark Series) than 2023.
