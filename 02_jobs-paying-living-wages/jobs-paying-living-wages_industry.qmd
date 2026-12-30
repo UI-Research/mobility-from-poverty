@@ -636,3 +636,398 @@ evaluate_final_data(
 )
 
 ```
+
+# State and National Results
+
+This section adds results for the 50 states and DC, and for the nation. The metric is the same as for counties: average weekly pay divided by the weekly living wage for one adult with two children.
+
+- **Average pay** comes straight from the QCEW. The files we already download include state and national rows, so we do not add up counties. This matters because the BLS hides (suppresses) pay in some small counties, but those jobs are still counted in the state and national rows.
+- **Living wage** is only delivered to us by county. We take a population-weighted average of the counties, which is how the [Living Wage Institute](https://livingwage.mit.edu/pages/methodology) calculates its own state values.
+
+The "All" subgroup is the overall metric, so this program also writes the overall state and national files. That way the overall and industry files can't disagree.
+
+## State and National QCEW
+
+```{r}
+#' Load the state and national rows of the QCEW .xlsx files
+#'
+#' @param file The file name
+#'
+#' @returns QCEW data with one row per geography, ownership, and industry. The
+#' nation has "US" in the state column.
+#' 
+load_qcew_state_national <- function(file) {
+  
+  # pull year from the file name
+  year <- paste0("20", str_remove_all(file, "[a-z]|[\\.]")) |>
+    as.numeric()
+  
+  # read_excel() reads the first sheet, which covers the 50 states and DC.
+  # Puerto Rico and the Virgin Islands are on the second sheet, so they are
+  # already left out.
+  read_excel(here("02_jobs-paying-living-wages", "data", "qcew", file)) |>
+    clean_names() |>
+    filter(area_type %in% c("State", "Nation")) |>
+    mutate(
+      # the file has its own year column, stored as text
+      year = as.numeric(year),
+      # suppressed values are reported as zeros
+      annual_average_weekly_wage = na_if(annual_average_weekly_wage, 0)
+    ) |>
+    select(
+      year,
+      state = st,
+      own,
+      naics,
+      annual_average_weekly_wage,
+      annual_average_establishment_count
+    )
+  
+}
+
+qcew_state_national <- map_dfr(.x = qcew_files, .f = load_qcew_state_national)
+
+```
+
+We use the same industry groups as the county data. 
+
+Three groups combine more than one QCEW row: Public Administration (federal, state, and local government), Professional Services, and Leisure and Other. Like the county code, we take the simple average of the weekly wages in each group. This gives a small sector the same weight as a large one, so it is not exactly the average pay of all jobs in the group. We keep it so that county, state, and national values can be compared.
+
+If one of the rows is suppressed, the group is missing. We don't average only the rows we can see because that would change what the group means. 
+
+```{r}
+qcew_state_national <- qcew_state_national |>
+  mutate(
+    subgroup = case_when(
+      naics == 10 & own == 0 ~ "All",
+      naics == 101 ~ "Goods Producing",
+      naics == 10 & own %in% c(1, 2, 3) ~ "Public Administration",
+      naics == 1021 ~ "Trade, Transit, Utilities",
+      naics == 1022 ~ "Information Services",
+      naics == 1023 | naics == 1024 ~ "Professional Services",
+      naics == 1025 ~ "Education and Health",
+      naics == 1026 | naics == 1027 ~ "Leisure and Other"
+    )
+  ) |>
+  filter(!is.na(subgroup)) |>
+  group_by(year, state, subgroup) |>
+  summarize(
+    annual_average_weekly_wage = mean(annual_average_weekly_wage),
+    annual_average_establishment_count = sum(annual_average_establishment_count),
+    .groups = "drop"
+  )
+
+# 51 states and the nation should each have 8 rows every year
+stopifnot(all(count(qcew_state_national, year)$n == 52 * 8))
+
+```
+
+These are the state values that are missing because the BLS suppressed them.
+
+```{r}
+qcew_state_national |>
+  filter(is.na(annual_average_weekly_wage))
+
+```
+
+## State and National Living Wages
+
+### Population Weights
+
+We need a population for every county in the living wage data. The two sources use different versions of county codes in some years, so we line up the population data with the living wage data:
+
+- **Alaska and South Dakota, 2014.** The living wage data use the newer codes for two counties that were renamed in 2015.
+- **Alaska, 2020 to 2022.** The living wage data still have Valdez-Cordova (02261), which was split into two areas.
+- **Connecticut, 2022 and later.** The living wage data still have the 8 old counties, but the population data switch to 9 planning regions. The regions don't nest in the old counties, so we use the last population we have for the old counties (2021). This only decides how much each county counts within Connecticut. 
+
+```{r}
+#| message: false
+
+county_populations <- read_csv(here("geographic-crosswalks", "data", "county-populations.csv")) |>
+  select(year, state, county, population) |>
+  # when a new year is added before its population estimates are released, use
+  # the latest population we have
+  arrange(year) |>
+  group_by(state, county) |>
+  fill(population, .direction = "down") |>
+  ungroup()
+
+# we use total population to combine states into the nation, so we calculate it
+# before changing any county codes
+state_populations <- county_populations |>
+  group_by(year, state) |>
+  summarize(population = sum(population), .groups = "drop")
+
+connecticut_populations <- county_populations |>
+  filter(state == "09", year == 2021) |>
+  select(-year) |>
+  expand_grid(year = 2022:max(county_populations$year))
+
+population_weights <- county_populations |>
+  filter(!(state == "09" & year >= 2022)) |>
+  bind_rows(connecticut_populations) |>
+  mutate(
+    county = case_when(
+      # Wade Hampton became Kusilvak 
+      year == 2014 & state == "02" & county == "270" ~ "158",
+      # Shannon became Oglala Lakota
+      year == 2014 & state == "46" & county == "113" ~ "102",
+      # Chugach and Copper River were Valdez-Cordova
+      year %in% 2020:2022 & state == "02" & county %in% c("063", "066") ~ "261",
+      .default = county
+    )
+  ) |>
+  group_by(year, state, county) |>
+  summarize(population = sum(population), .groups = "drop")
+
+```
+
+### Average the County Living Wages
+
+We go from counties to states, and then from states to the nation. Using total state populations in the second step means that the Connecticut fix above can't change how much Connecticut counts in the national value. 
+
+```{r}
+living_wage_weighted <- living_wage |>
+  left_join(population_weights, by = c("year", "state", "county"))
+
+# every county living wage should have a weight, and the other way around
+stopifnot(!anyNA(living_wage_weighted$population))
+stopifnot(
+  population_weights |>
+    filter(year %in% living_wage$year) |>
+    anti_join(living_wage, by = c("year", "state", "county")) |>
+    nrow() == 0
+)
+
+living_wage_state <- living_wage_weighted |>
+  group_by(year, state) |>
+  summarize(wage_adj = weighted.mean(wage_adj, w = population), .groups = "drop")
+
+living_wage_national <- living_wage_state |>
+  left_join(state_populations, by = c("year", "state")) |>
+  group_by(year) |>
+  summarize(wage_adj = weighted.mean(wage_adj, w = population)) |>
+  # match the code for the nation in the QCEW
+  mutate(state = "US")
+
+living_wage_national
+
+```
+
+## State and National Ratios
+
+The data quality flag uses the same rule as the counties: 3 if there are fewer than 30 establishments and 1 otherwise. Every state has far more than 30 establishments in every industry, so every value we can calculate gets a 1. When the ratio is missing, the flag is missing too. 
+
+```{r}
+state_national <- qcew_state_national |>
+  left_join(
+    bind_rows(living_wage_state, living_wage_national), 
+    by = c("year", "state")
+  ) |>
+  mutate(
+    ratio_living_wage = annual_average_weekly_wage / (wage_adj * 40),
+    ratio_living_wage_quality = case_when(
+      is.na(ratio_living_wage) ~ NA,
+      annual_average_establishment_count < 30 ~ 3,
+      .default = 1
+    ),
+    subgroup_type = if_else(subgroup == "All", "all", "industry")
+  )
+
+# a missing living wage would mean that the years in the two sources don't match
+stopifnot(!anyNA(state_national$wage_adj))
+
+final_state_industry <- state_national |>
+  filter(state != "US") |>
+  arrange(year, state, subgroup_type, subgroup) |>
+  select(year, state, subgroup_type, subgroup, ratio_living_wage, ratio_living_wage_quality)
+
+final_national_industry <- state_national |>
+  filter(state == "US") |>
+  arrange(year, subgroup_type, subgroup) |>
+  select(year, subgroup_type, subgroup, ratio_living_wage, ratio_living_wage_quality)
+
+final_state_all <- final_state_industry |>
+  filter(subgroup == "All") |>
+  select(-subgroup_type, -subgroup)
+
+final_national_all <- final_national_industry |>
+  filter(subgroup == "All") |>
+  select(-subgroup_type, -subgroup)
+
+```
+
+## State and National Checks
+
+We check the number of rows and missing values in each year. 
+
+```{r}
+final_state_industry |>
+  group_by(year) |>
+  summarize(
+    rows = n(),
+    states = n_distinct(state),
+    missing = sum(is.na(ratio_living_wage)),
+    min = min(ratio_living_wage, na.rm = TRUE),
+    max = max(ratio_living_wage, na.rm = TRUE)
+  )
+
+final_national_all
+
+```
+
+The jumps between 2018 and 2019, 2022 and 2023, and 2023 and 2024 can come from switching between Living Wage Institute deliveries, not only from changes in pay. The county data have the same breaks. 
+
+```{r}
+ggplot() +
+  geom_line(
+    data = final_state_industry, 
+    mapping = aes(year, ratio_living_wage, group = state), 
+    alpha = 0.2
+  ) +
+  geom_line(
+    data = final_national_industry, 
+    mapping = aes(year, ratio_living_wage), 
+    color = "red"
+  ) +
+  facet_wrap(~ subgroup, scales = "free_y") +
+  labs(
+    title = "State Ratios (Gray) and the National Ratio (Red)",
+    x = NULL
+  )
+
+```
+
+### Compare Counties, States, and the Nation
+
+The nation should always fall between the lowest and highest state. For the overall metric, every state should fall between its lowest and highest county. 
+
+This is not always true for industries, for three reasons:
+
+- Some counties are suppressed, so we can't see their pay. 
+- Some jobs are not assigned to a county (county 999 in the QCEW), so they count for the state but not for any county. For example, these are 14,517 high-paying professional jobs in New Hampshire in 2021.
+- Some industries are concentrated in one expensive county. In Washington, most information jobs are in King County, but the state living wage also includes cheaper counties. This makes the state ratio higher than King County's.
+
+We print the industry rows outside of the range so we can review them.
+
+```{r}
+county_ranges <- final_data |>
+  # Connecticut has no county results after 2021, so it is not checked there
+  filter(!is.na(ratio_living_wage)) |>
+  group_by(year, state, subgroup) |>
+  summarize(
+    low = min(ratio_living_wage), 
+    high = max(ratio_living_wage), 
+    .groups = "drop"
+  )
+
+states_outside_county_range <- final_state_industry |>
+  inner_join(county_ranges, by = c("year", "state", "subgroup")) |>
+  # DC has one county and QCEW wages are whole dollars, so allow for rounding
+  filter(ratio_living_wage < low - 0.002 | ratio_living_wage > high + 0.002)
+
+stopifnot(!any(states_outside_county_range$subgroup == "All"))
+
+count(states_outside_county_range, state, subgroup)
+
+nation_outside_state_range <- final_state_industry |>
+  group_by(year, subgroup) |>
+  summarize(
+    low = min(ratio_living_wage, na.rm = TRUE), 
+    high = max(ratio_living_wage, na.rm = TRUE), 
+    .groups = "drop"
+  ) |>
+  inner_join(final_national_industry, by = c("year", "subgroup")) |>
+  filter(ratio_living_wage < low | ratio_living_wage > high)
+
+stopifnot(nrow(nation_outside_state_range) == 0)
+
+```
+
+Next, we compare each state with the population-weighted average of its counties. They should be close but not equal. We expect most states to be a bit higher than their counties because pay is averaged over jobs, and jobs are concentrated in high-paying counties.
+
+```{r}
+county_average <- final_data |>
+  left_join(county_populations, by = c("year", "state", "county")) |>
+  filter(subgroup == "All", !is.na(ratio_living_wage)) |>
+  group_by(year, state) |>
+  summarize(
+    county_average = weighted.mean(ratio_living_wage, w = population), 
+    .groups = "drop"
+  )
+
+state_county_comparison <- final_state_all |>
+  # Connecticut has no county results after 2021
+  inner_join(county_average, by = c("year", "state")) |>
+  mutate(difference = ratio_living_wage - county_average)
+
+summary(state_county_comparison$difference)
+
+state_county_comparison |>
+  slice_max(abs(difference), n = 10)
+
+state_county_comparison |>
+  ggplot(aes(county_average, ratio_living_wage)) +
+  geom_abline() +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "State Ratios are Close to the Average of Their Counties",
+    x = "Population-weighted average of counties",
+    y = "State ratio"
+  )
+
+```
+
+## Finalize State and National Files
+
+```{r}
+final_path <- here("02_jobs-paying-living-wages", "data", "final")
+
+write_csv(final_state_all, file.path(final_path, "living_wage_state_all_longitudinal.csv"))
+write_csv(final_state_industry, file.path(final_path, "living_wage_state_industry_longitudinal.csv"))
+write_csv(final_national_all, file.path(final_path, "living_wage_national_all_longitudinal.csv"))
+write_csv(final_national_industry, file.path(final_path, "living_wage_national_industry_longitudinal.csv"))
+
+```
+
+## Evaluate State and National Files
+
+```{r}
+# The county section last loaded evaluate_final_data_checks.R, which has a
+# function with the same name but different arguments. We need the version that
+# uses the evaluation forms, so we load it again.
+source(here("functions", "testing", "evaluate_final_data.R"))
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_living_wage_overall_state.csv",
+  data = final_state_all,  
+  geography = "state",
+  subgroups = FALSE, 
+  confidence_intervals = FALSE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_living_wage_industry_state.csv",
+  data = final_state_industry,  
+  geography = "state",
+  subgroups = TRUE, 
+  confidence_intervals = FALSE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_living_wage_overall_national.csv",
+  data = final_national_all,  
+  geography = "national",
+  subgroups = FALSE, 
+  confidence_intervals = FALSE
+)
+
+evaluate_final_data(
+  exp_form_path = "99a_final-evaluation/evaluation_form_living_wage_industry_national.csv",
+  data = final_national_industry,  
+  geography = "national",
+  subgroups = TRUE, 
+  confidence_intervals = FALSE
+)
+
+```
