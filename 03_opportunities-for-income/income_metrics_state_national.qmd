@@ -1,0 +1,1684 @@
+---
+title: "Opportunity for Income Predictor, state and national"
+author: "Rob Pitingolo"
+date: today
+format:
+  html:
+    toc: true
+    toc_float: true
+    embed-resources: true
+    code-fold: show
+editor_options:
+  chunk_output_type: console
+params:
+  year: "2024"
+  subgroup_year: "2023"
+  inflation_year: "2024"
+---
+
+## Overview
+
+*Program for the creation of state- and national-level Opportunity for Income
+Predictor indicators.*
+
+**Purpose**: Produce estimates of household income at the 20th, 50th (median),
+and 80th percentiles for the 50 states and DC, and for the United States as a
+whole. The analysis will include overall estimates and race/ethnicity and gender
+subgroup estimates.
+
+**Data source**: American Community Survey (ACS) household microdata from IPUMS.
+Overall estimates use 1-year ACS data; subgroup estimates use 5-year ACS data.
+
+**Population**: Private households, represented by one household record per
+household. Puerto Rico is excluded to align with the existing income products.
+
+**Methodology**: Estimate weighted income percentiles using household weights
+and ACS replicate weights for 95% confidence intervals. Overall estimates use
+1-year ACS samples; subgroup estimates use 5-year ACS samples. Income is
+adjusted to the inflation year specified below. The county-level PUMA
+allocation quality grades are not applicable to these geographies. Estimates
+with at least 30 valid household records receive quality flag 1; cells below
+that threshold are suppressed and receive a missing quality flag.
+
+**Expected outputs**: Six longitudinal CSV files in
+`03_opportunities-for-income/final/`:
+
+- `metrics_income_state_all_longitudinal.csv`
+- `metrics_income_state_gender_longitudinal.csv`
+- `metrics_income_state_race-ethnicity_longitudinal.csv`
+- `metrics_income_national_all_longitudinal.csv`
+- `metrics_income_national_gender_longitudinal.csv`
+- `metrics_income_national_race-ethnicity_longitudinal.csv`
+
+**Computing requirements**: ACS microdata and replicate weights are large and
+can require substantial memory and processing time. Use a machine with
+adequate RAM and allow time for IPUMS retrieval and survey estimation.
+
+## Output Data Dictionary
+
+Each output will contain the survey year, its geographic identifier, income
+percentile estimates and their confidence bounds, and quality flags. Subgroup
+outputs will additionally identify the subgroup type and subgroup value.
+
+- **year**: ACS survey year
+- **state**: Two-digit state FIPS code in state files; `"00"` identifies the
+  United States in national files
+- **pctl_income_20**, **pctl_income_50**, **pctl_income_80**: Weighted 20th,
+  50th, and 80th household income percentiles, in inflation-adjusted dollars
+- **`*_lb`**, **`*_ub`**: Lower and upper confidence interval bounds
+- **`*_quality`**: Quality indicator for the corresponding estimate
+- **subgroup_type**, **subgroup**: Subgroup dimension and value, in subgroup
+  outputs only
+
+## Important Notes and Warnings
+
+**IPUMS access**: An IPUMS API key is required when extracts are not already
+available through the configured AWS location. Internal users must request
+AWS access and set credentials in their environment; do not put credentials
+in this document.
+
+**File paths**: Ensure no folder in the repository path contains the acronym
+"UMF", as this can cause errors in the IPUMS retrieval functions.
+
+## Parameters Guide
+
+- **params$year**: 1-year ACS survey year for overall estimates.
+- **params$subgroup_year**: 5-year ACS survey year for subgroup estimates.
+- **params$inflation_year**: Year to which income values are adjusted.
+- **single_year_update**: Set to `"Yes"` to process a single new survey year or
+  `"No"` to rebuild and validate the longitudinal data.
+- **overall_years_to_process** and **subgroup_years_to_process**: The survey
+  years processed in this run. A full rebuild uses the same years as the
+  existing county products; a single-year update uses the YAML year
+  parameters.
+- **IPUMS extract dates**: Dates identifying the overall and subgroup
+  household and replicate-weight extracts. Change these only when the
+  corresponding extracts are re-pulled.
+
+## Housekeeping
+
+### Load Required Packages and Shared Repository Functions
+
+Load the packages used throughout the analysis. Shared repository functions
+are limited to retrieving IPUMS data and evaluating final datasets; metric
+calculations and data assembly will be implemented in this QMD.
+
+```{r}
+library(tidyverse)
+library(Hmisc)
+library(here)
+library(ipumsr)
+library(reactable)
+library(srvyr)
+library(scales)
+
+options(scipen = 999)
+
+theme_set(theme_minimal())
+
+# DO NOT PUSH YOUR API KEY. Set it in your local environment when needed.
+# set_ipums_api_key("Your KEY", save = TRUE)
+
+# AWS configuration for internal users with access
+s3_dir <- "03_opportunities-for-income/data/acs"
+my_bucket <- "mobility-from-poverty-test"
+
+# Shared repository infrastructure for data retrieval and final-data checks
+source(here::here("functions", "API", "extract_ipums_aws.R"))
+source(here::here("functions", "API", "ipums_repwt_household_aws.R"))
+source(here::here("functions", "testing", "evaluate_final_data.R"))
+```
+
+### Extract Dates
+
+Record the latest dates for the overall and subgroup household extracts and
+their replicate weights. Update these values only when the corresponding
+IPUMS extracts are re-pulled.
+
+```{r}
+ipums_extract_date <- "02_13_25"
+ipums_repwt_extract_date <- "02_13_25"
+ipums_subgroup_extract_date <- "02_28_25"
+ipums_subgroup_repwt_extract_date <- "03_07_25"
+```
+
+### Configure the Update
+
+Set the update mode and list the survey years to process. The initial build
+backfills the years already used by the overall and subgroup county products.
+The year loop processes one survey at a time to limit memory use.
+
+```{r}
+single_year_update <- "No"
+
+all_overall_years <- c(
+  "2014", "2015", "2016", "2017", "2018", "2019",
+  "2021", "2022", "2023", "2024"
+)
+
+all_subgroup_years <- c("2014", "2016", "2018", "2021", "2023")
+
+if (single_year_update == "Yes") {
+  overall_years_to_process <- params$year
+  subgroup_years_to_process <- params$subgroup_year
+} else if (single_year_update == "No") {
+  overall_years_to_process <- all_overall_years
+  subgroup_years_to_process <- all_subgroup_years
+} else {
+  stop('single_year_update must be either "Yes" or "No".')
+}
+```
+
+## Read ACS Data
+
+The overall and subgroup estimates use separate ACS sample designs and
+therefore have separate survey-year parameters. IPUMS identifies 1-year ACS
+samples as `usYYYYa` and 5-year ACS samples as `usYYYYc`. Only use released
+survey samples; for example, no 1-year ACS sample was released for 2020.
+
+Read the household microdata and household replicate weights for the selected
+sample. The microdata contains person records, so retain one record per
+household (`PERNUM == 1`) before calculating household income statistics.
+Check that the requested survey samples are present and that the household
+and replicate-weight records match before joining them.
+
+The initial longitudinal build processes each year separately rather than
+loading all ACS samples at once. This keeps the large microdata and replicate
+weight extracts from accumulating in memory.
+
+### Retrieve a Single ACS Sample and Its Replicate Weights
+
+This QMD retrieves and joins one survey year per call. The same inline
+function handles the 1-year overall and 5-year subgroup extracts, checks the
+requested year and replicate-weight coverage, and returns household records.
+Restrict the join to private households because the replicate-weight extract
+does not contain group-quarters records.
+
+```{r}
+household_gq <- c(
+  "Households under 1970 definition",
+  "Additional households under 1990 definition",
+  "Additional households under 2000 definition"
+)
+
+read_income_sample <- function(.year, .sample_type) {
+  if (.sample_type == "overall") {
+    survey_suffix <- "a"
+    survey_period <- "1-year"
+    household_extract_name <- paste0("umf_data_", .year, "_income_all")
+    replicate_extract_name <- paste0(
+      "household_replicate_weights_", .year, "_1year"
+    )
+    household_extract_date <- ipums_extract_date
+    replicate_extract_date <- ipums_repwt_extract_date
+  } else if (.sample_type == "subgroup") {
+    survey_suffix <- "c"
+    survey_period <- "5-year"
+    household_extract_name <- paste0("umf_data_", .year, "_5year_acs")
+    replicate_extract_name <- paste0(
+      "household_replicate_weights_", .year, "_5year"
+    )
+    household_extract_date <- ipums_subgroup_extract_date
+    replicate_extract_date <- ipums_subgroup_repwt_extract_date
+  } else {
+    stop('Sample type must be either "overall" or "subgroup".')
+  }
+
+  acs_surveys <- list(paste0("us", .year, survey_suffix))
+
+  acs <- extract_ipums_aws(
+    extract_name = household_extract_name,
+    extract_date = household_extract_date,
+    extract_description = paste0(
+      "Household income microdata, ",
+      .sample_type,
+      ", ACS ",
+      .year,
+      " (",
+      survey_period,
+      ")."
+    ),
+    survey = acs_surveys
+  )
+
+  acs_hh <- acs %>%
+    filter(pernum == 1, gq %in% household_gq)
+  rm(acs)
+
+  if (nrow(acs_hh) == 0 ||
+      !all(as.character(acs_hh$year) == .year) ||
+      n_distinct(acs_hh$sample) != 1L) {
+    stop("The retrieved household extract does not match ACS year ", .year, ".")
+  }
+
+  if (anyDuplicated(acs_hh$unique_person_id)) {
+    stop("Household identifiers are not unique for ACS year ", .year, ".")
+  }
+
+  repwts <- ipums_repwt_household_aws(
+    extract_name = replicate_extract_name,
+    extract_date = replicate_extract_date,
+    extract_description = paste0(
+      "Household replicate weights, ",
+      .sample_type,
+      ", ACS ",
+      .year,
+      " (",
+      survey_period,
+      ")."
+    ),
+    survey = acs_surveys
+  ) %>%
+    select(-cbserial, -cbpernum)
+
+  repwts_hh <- repwts %>%
+    select(-sample)
+  rm(repwts)
+
+  repwt_names <- names(repwts_hh) %>%
+    str_subset("^repwt[0-9]+$")
+
+  if (length(repwt_names) != 80L) {
+    stop("The ACS extract must contain all 80 replicate weights for ", .year, ".")
+  }
+
+  if (anyDuplicated(repwts_hh$unique_person_id)) {
+    stop("Replicate-weight identifiers are not unique for ACS year ", .year, ".")
+  }
+
+  missing_repwts <- acs_hh %>%
+    distinct(unique_person_id) %>%
+    anti_join(
+      repwts_hh %>% distinct(unique_person_id),
+      by = "unique_person_id"
+    )
+
+  if (nrow(missing_repwts) > 0) {
+    stop("Household replicate weights are missing for ACS year ", .year, ".")
+  }
+
+  acs_combined <- left_join(
+    acs_hh,
+    repwts_hh,
+    by = "unique_person_id"
+  )
+
+  if (nrow(acs_combined) != nrow(acs_hh) ||
+      any(vapply(acs_combined[repwt_names], anyNA, logical(1)))) {
+    stop("The replicate-weight join is incomplete for ACS year ", .year, ".")
+  }
+
+  rm(acs_hh, repwts_hh, missing_repwts)
+  acs_combined
+}
+```
+
+## Clean Data and Define the Population
+
+The analysis population is private households, not people or group quarters.
+Convert IPUMS special values for household income that indicate missing or
+not-in-universe responses to missing values, then retain valid household
+income observations for the percentile calculations.
+
+Create race/ethnicity and gender subgroup variables using the definitions in
+the existing county subgroup income program. Keep subgroup construction and
+missing-value handling explicit so the same definitions are used for state
+and national outputs.
+
+Check the household and vacancy distributions, then clean each sample using
+the same population and subgroup definitions. Household income values coded
+as `9999999` are treated as missing and excluded from percentile calculations.
+This inline function is called separately for each survey year.
+
+```{r}
+prepare_income_data <- function(.data, .year) {
+  if (nrow(.data) == 0 ||
+      !all(as.character(.data$year) == .year)) {
+    stop("Household data is empty or does not match ACS year ", .year, ".")
+  }
+
+  if (!all(.data$vacancy == "0")) {
+    stop("Vacant housing records were found in ACS year ", .year, ".")
+  }
+
+  prepared <- .data %>%
+    filter(pernum == 1, gq %in% household_gq) %>%
+    mutate(
+      year = as.integer(year),
+      statefip = str_pad(as.character(statefip), width = 2, pad = "0"),
+      household_income = if_else(
+        hhincome == 9999999,
+        NA_real_,
+        as.numeric(hhincome)
+      ),
+      subgroup_race = case_when(
+        is.na(hispan) | is.na(race) ~ NA_character_,
+        hispan != "Not Hispanic" ~ "Hispanic",
+        race == "White" ~ "White, Non-Hispanic",
+        race == "Black/African American" ~ "Black, Non-Hispanic",
+        !race %in% c("Black/African American", "White") ~
+          "Other Races and Ethnicities",
+        TRUE ~ NA_character_
+      ),
+      subgroup_gender = case_when(
+        sex == "Male" ~ "Male",
+        sex == "Female" ~ "Female",
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    filter(!is.na(household_income), statefip != "72")
+
+  if (nrow(prepared) == 0) {
+    stop("Household cleaning removed all valid records for ACS year ", .year, ".")
+  }
+
+  if (anyNA(prepared$household_income) ||
+      any(prepared$statefip == "72") ||
+      !all(prepared$gq %in% household_gq)) {
+    stop("Household cleaning checks failed for ACS year ", .year, ".")
+  }
+
+  prepared
+}
+```
+
+## Prepare State and National Geographies
+
+Use the household record's state FIPS code for state estimates, including the
+50 states and DC and excluding Puerto Rico. Produce national estimates from
+the eligible household records as a separate geography; do not derive national
+percentiles by averaging the state percentiles, because quantiles are not
+additive.
+
+State and national calculations do not require the county PUMA crosswalk or
+its fractional allocation weights. Use the ACS household and replicate
+weights directly for these geographies.
+
+## Adjust Household Income for Inflation
+
+Adjust household income to `params$inflation_year` using the IPUMS CPI
+adjustments and the `ADJUST` variable, following the existing income QMDs.
+Check the adjustment inputs and the resulting income distribution before
+calculating percentiles.
+
+The IPUMS CPI tables convert each survey year's income to 1999 dollars and
+then to the requested inflation year. The `ADJUST` variable accounts for the
+income reference period within each survey year. Apply the same adjustment to
+both samples, and stop if a survey year or adjustment factor is missing.
+
+```{r}
+cpi_data <- rvest::read_html("https://usa.ipums.org/usa/cpi99.shtml") %>%
+  rvest::html_element("table") %>%
+  rvest::html_table() %>%
+  janitor::clean_names() %>%
+  select(data_year, income_year, cpi_to_1999 = cpi99) %>%
+  mutate(
+    data_year = as.numeric(data_year),
+    income_year = readr::parse_number(income_year),
+    cpi_to_1999 = as.numeric(cpi_to_1999)
+  ) %>%
+  filter(!is.na(data_year))
+
+if (anyDuplicated(cpi_data$data_year)) {
+  stop("The IPUMS CPI table has duplicate survey years.")
+}
+
+cpi_tables <- rvest::read_html("https://cps.ipums.org/cps/cpi99.shtml") %>%
+  rvest::html_elements("table") %>%
+  rvest::html_table()
+
+if (length(cpi_tables) < 2) {
+  stop("The IPUMS alternate CPI table was not found.")
+}
+
+alternate_factor <- cpi_tables[[2]] %>%
+  janitor::clean_names() %>%
+  select(income_year, alternate_factor) %>%
+  mutate(
+    income_year = as.numeric(str_sub(income_year, 1, 4)),
+    alternate_factor = as.numeric(alternate_factor)
+  ) %>%
+  filter(income_year == as.numeric(params$inflation_year)) %>%
+  pull(alternate_factor)
+
+if (length(alternate_factor) != 1L || !is.finite(alternate_factor)) {
+  stop("Could not find one valid CPI factor for params$inflation_year.")
+}
+
+adjust_income_for_inflation <- function(.data, .year) {
+  missing_cpi_years <- .data %>%
+    distinct(year) %>%
+    anti_join(cpi_data, by = c("year" = "data_year"))
+
+  if (nrow(missing_cpi_years) > 0) {
+    stop("The IPUMS CPI table does not include ACS year ", .year, ".")
+  }
+
+  prepared <- .data %>%
+    left_join(cpi_data, by = c("year" = "data_year")) %>%
+    mutate(
+      household_income = household_income *
+        cpi_to_1999 *
+        alternate_factor *
+        adjust
+    ) %>%
+    select(
+      year,
+      sample,
+      statefip,
+      hhwt,
+      matches("^repwt[0-9]+$"),
+      household_income,
+      subgroup_race,
+      subgroup_gender
+    )
+
+  if (anyNA(prepared$household_income) ||
+      any(!is.finite(prepared$household_income))) {
+    stop("Inflation adjustment failed for ACS year ", .year, ".")
+  }
+
+  prepared
+}
+```
+
+The CPI tables are read once. Each survey year is adjusted and summarized
+before its large microdata frame is removed from memory.
+
+## Calculate Income Percentiles
+
+For each year and geography, calculate the weighted 20th, 50th, and 80th
+percentiles of household income. Use the ACS household weight and the 80
+household replicate weights with the JK1 replicate design to estimate
+confidence intervals. The existing income calculations use the HF3 quantile
+rule; retain that rule for comparability.
+
+Repeat the calculation for race/ethnicity and gender subgroups. Apply
+sample-size suppression before estimation. Use a minimum of 30 unweighted
+household records per estimate, reusing the existing income program's
+minimum-sample cutoff. Unlike the county program's AFACT-adjusted effective
+count, the state and national count uses household records directly because
+no county allocation weights apply. Estimates meeting the threshold receive
+quality flag 1; cells below it will be suppressed and receive a missing
+quality flag. Do not reuse county allocation grades 2 and 3, which describe
+county-specific PUMA overlap.
+
+### Define State Coverage and the Sample-Size Rule
+
+The state output includes the 50 states and DC. Validate the FIPS codes in
+both samples before estimating, so unexpected geographies are not silently
+included in either state or national results.
+
+```{r}
+state_fips <- c(
+  "01", "02", "04", "05", "06", "08", "09", "10", "11", "12", "13",
+  "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25",
+  "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36",
+  "37", "38", "39", "40", "41", "42", "44", "45", "46", "47", "48",
+  "49", "50", "51", "53", "54", "55", "56"
+)
+
+if (length(state_fips) != 51L || anyDuplicated(state_fips)) {
+  stop("The state geography list must contain 50 states and DC exactly once.")
+}
+
+minimum_sample_size <- 30L
+```
+
+### Count Eligible Households
+
+Count valid household records for each analysis cell. Because no county
+crosswalk is applied, this is the unweighted household record count rather
+than a fractional allocation count.
+
+```{r}
+count_sample_size <- function(.data, .group_vars) {
+  .data %>%
+    group_by(across(all_of(.group_vars))) %>%
+    summarise(sample_n = n(), .groups = "drop") %>%
+    mutate(
+      quality_flag = if_else(
+        sample_n >= minimum_sample_size,
+        1L,
+        NA_integer_
+      )
+    )
+}
+
+```
+
+### Calculate Survey-Weighted Percentiles
+
+Estimate the three percentiles with the ACS household weight and all 80
+replicate weights. State estimates are processed one state at a time to limit
+memory use; national estimates are calculated directly from the national
+household records, not by combining state estimates.
+
+```{r}
+calculate_income_quantiles <- function(
+  .data,
+  .sample_sizes,
+  .group_vars,
+  .split_by_state = FALSE
+) {
+  eligible_groups <- .sample_sizes %>%
+    filter(sample_n >= minimum_sample_size) %>%
+    select(all_of(.group_vars))
+
+  eligible_data <- .data %>%
+    inner_join(eligible_groups, by = .group_vars)
+
+  if (nrow(eligible_data) == 0) {
+    stop("No estimate cells meet the minimum household sample size.")
+  }
+
+  estimate_groups <- function(.group_data) {
+    .group_data %>%
+      as_survey_rep(
+        weights = hhwt,
+        repweights = matches("^repwt[0-9]+$"),
+        type = "JK1",
+        scale = 4 / 80,
+        rscales = rep(1, 80),
+        mse = TRUE
+      ) %>%
+      group_by(across(all_of(.group_vars))) %>%
+      summarise(
+        pctl_income = survey_quantile(
+          household_income,
+          quantiles = c(0.2, 0.5, 0.8),
+          vartype = "ci",
+          na.rm = FALSE,
+          qrule = "hf3"
+        )
+      ) %>%
+      ungroup()
+  }
+
+  if (.split_by_state) {
+    results <- eligible_data %>%
+      group_split(statefip) %>%
+      map_dfr(estimate_groups)
+  } else {
+    results <- estimate_groups(eligible_data)
+  }
+
+  results %>%
+    left_join(.sample_sizes, by = .group_vars)
+}
+
+summarise_income_distribution <- function(.data) {
+  .data %>%
+    summarise(
+      year = first(year),
+      sample_n = n(),
+      minimum = min(household_income),
+      p01 = quantile(household_income, 0.01, names = FALSE),
+      median = median(household_income),
+      p99 = quantile(household_income, 0.99, names = FALSE),
+      maximum = max(household_income)
+    )
+}
+
+summarise_subgroup_distribution <- function(
+  .data,
+  .subgroup_var,
+  .subgroup_type
+) {
+  .data %>%
+    filter(!is.na(.data[[.subgroup_var]])) %>%
+    select(
+      year,
+      household_income,
+      subgroup = all_of(.subgroup_var)
+    ) %>%
+    group_by(year, subgroup) %>%
+    summarise(
+      sample_n = n(),
+      p01 = quantile(household_income, 0.01, names = FALSE),
+      median = median(household_income),
+      p99 = quantile(household_income, 0.99, names = FALSE),
+      .groups = "drop"
+    ) %>%
+    mutate(subgroup_type = .subgroup_type)
+}
+
+process_income_year <- function(.year, .sample_type) {
+  message("Processing ", .sample_type, " ACS year ", .year, ".")
+
+  acs_combined <- read_income_sample(.year, .sample_type)
+  prepared <- prepare_income_data(acs_combined, .year)
+  rm(acs_combined)
+
+  prepared <- adjust_income_for_inflation(prepared, .year)
+
+  unexpected_state_fips <- setdiff(unique(prepared$statefip), state_fips)
+  if (length(unexpected_state_fips) > 0) {
+    stop(
+      "Unexpected state FIPS code(s) in ACS year ",
+      .year,
+      ": ",
+      paste(unexpected_state_fips, collapse = ", ")
+    )
+  }
+
+  missing_state_fips <- setdiff(state_fips, unique(prepared$statefip))
+  if (length(missing_state_fips) > 0) {
+    warning(
+      "No valid household records for state FIPS code(s) in ACS year ",
+      .year,
+      ": ",
+      paste(missing_state_fips, collapse = ", "),
+      call. = FALSE
+    )
+  }
+
+  income_distribution <- summarise_income_distribution(prepared) %>%
+    mutate(sample_type = .sample_type)
+  subgroup_distribution <- tibble()
+
+  if (.sample_type == "overall") {
+    sample_sizes_all_state <- count_sample_size(
+      prepared,
+      c("year", "statefip")
+    )
+    sample_sizes_all_national <- count_sample_size(prepared, "year")
+
+    output <- list(
+      all_state = calculate_income_quantiles(
+        prepared,
+        sample_sizes_all_state,
+        c("year", "statefip"),
+        .split_by_state = TRUE
+      ),
+      all_national = calculate_income_quantiles(
+        prepared,
+        sample_sizes_all_national,
+        "year"
+      ),
+      sample_sizes_all_state = sample_sizes_all_state,
+      sample_sizes_all_national = sample_sizes_all_national
+    )
+  } else {
+    sample_sizes_subgroup_all_state <- count_sample_size(
+      prepared,
+      c("year", "statefip")
+    )
+    sample_sizes_subgroup_all_national <- count_sample_size(
+      prepared,
+      "year"
+    )
+    sample_sizes_race_state <- prepared %>%
+      filter(!is.na(subgroup_race)) %>%
+      count_sample_size(c("year", "statefip", "subgroup_race"))
+    sample_sizes_race_national <- prepared %>%
+      filter(!is.na(subgroup_race)) %>%
+      count_sample_size(c("year", "subgroup_race"))
+    sample_sizes_gender_state <- prepared %>%
+      filter(!is.na(subgroup_gender)) %>%
+      count_sample_size(c("year", "statefip", "subgroup_gender"))
+    sample_sizes_gender_national <- prepared %>%
+      filter(!is.na(subgroup_gender)) %>%
+      count_sample_size(c("year", "subgroup_gender"))
+
+    output <- list(
+      subgroup_all_state = calculate_income_quantiles(
+        prepared,
+        sample_sizes_subgroup_all_state,
+        c("year", "statefip"),
+        .split_by_state = TRUE
+      ),
+      subgroup_all_national = calculate_income_quantiles(
+        prepared,
+        sample_sizes_subgroup_all_national,
+        "year"
+      ),
+      race_state = calculate_income_quantiles(
+        prepared,
+        sample_sizes_race_state,
+        c("year", "statefip", "subgroup_race"),
+        .split_by_state = TRUE
+      ),
+      race_national = calculate_income_quantiles(
+        prepared,
+        sample_sizes_race_national,
+        c("year", "subgroup_race")
+      ),
+      gender_state = calculate_income_quantiles(
+        prepared,
+        sample_sizes_gender_state,
+        c("year", "statefip", "subgroup_gender"),
+        .split_by_state = TRUE
+      ),
+      gender_national = calculate_income_quantiles(
+        prepared,
+        sample_sizes_gender_national,
+        c("year", "subgroup_gender")
+      ),
+      sample_sizes_subgroup_all_state = sample_sizes_subgroup_all_state,
+      sample_sizes_subgroup_all_national = sample_sizes_subgroup_all_national,
+      sample_sizes_race_state = sample_sizes_race_state,
+      sample_sizes_race_national = sample_sizes_race_national,
+      sample_sizes_gender_state = sample_sizes_gender_state,
+      sample_sizes_gender_national = sample_sizes_gender_national
+    )
+
+    subgroup_distribution <- bind_rows(
+      summarise_subgroup_distribution(
+        prepared,
+        "subgroup_race",
+        "race-ethnicity"
+      ),
+      summarise_subgroup_distribution(
+        prepared,
+        "subgroup_gender",
+        "gender"
+      )
+    )
+  }
+
+  output$income_distribution <- income_distribution
+  output$subgroup_distribution <- subgroup_distribution
+
+  rm(prepared, income_distribution, subgroup_distribution)
+  invisible(gc())
+  output
+}
+
+overall_year_results <- map(
+  overall_years_to_process,
+  ~ process_income_year(.x, "overall")
+)
+
+results_all_state <- map_dfr(overall_year_results, ~ .x$all_state)
+results_all_national <- map_dfr(overall_year_results, ~ .x$all_national)
+sample_sizes_all_state <- map_dfr(
+  overall_year_results,
+  ~ .x$sample_sizes_all_state
+)
+sample_sizes_all_national <- map_dfr(
+  overall_year_results,
+  ~ .x$sample_sizes_all_national
+)
+overall_income_distribution <- map_dfr(
+  overall_year_results,
+  ~ .x$income_distribution
+)
+
+subgroup_year_results <- map(
+  subgroup_years_to_process,
+  ~ process_income_year(.x, "subgroup")
+)
+
+results_subgroup_all_state <- map_dfr(
+  subgroup_year_results,
+  ~ .x$subgroup_all_state
+)
+results_subgroup_all_national <- map_dfr(
+  subgroup_year_results,
+  ~ .x$subgroup_all_national
+)
+results_race_state <- map_dfr(subgroup_year_results, ~ .x$race_state)
+results_race_national <- map_dfr(subgroup_year_results, ~ .x$race_national)
+results_gender_state <- map_dfr(subgroup_year_results, ~ .x$gender_state)
+results_gender_national <- map_dfr(subgroup_year_results, ~ .x$gender_national)
+sample_sizes_subgroup_all_state <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_subgroup_all_state
+)
+sample_sizes_subgroup_all_national <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_subgroup_all_national
+)
+sample_sizes_race_state <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_race_state
+)
+sample_sizes_race_national <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_race_national
+)
+sample_sizes_gender_state <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_gender_state
+)
+sample_sizes_gender_national <- map_dfr(
+  subgroup_year_results,
+  ~ .x$sample_sizes_gender_national
+)
+subgroup_income_distribution <- map_dfr(
+  subgroup_year_results,
+  ~ .x$subgroup_distribution
+)
+subgroup_all_income_distribution <- map_dfr(
+  subgroup_year_results,
+  ~ .x$income_distribution
+)
+
+rm(overall_year_results, subgroup_year_results)
+invisible(gc())
+```
+
+### Check the Percentile Estimates and Confidence Intervals
+
+For each calculated cell, verify that the percentile estimates and confidence
+interval bounds are present and ordered correctly.
+
+```{r}
+validate_percentile_results <- function(.data, .label) {
+  estimate_names <- c(
+    "pctl_income_q20",
+    "pctl_income_q50",
+    "pctl_income_q80"
+  )
+  interval_names <- c(
+    "pctl_income_q20_low",
+    "pctl_income_q20_upp",
+    "pctl_income_q50_low",
+    "pctl_income_q50_upp",
+    "pctl_income_q80_low",
+    "pctl_income_q80_upp"
+  )
+  required_names <- c(estimate_names, interval_names)
+
+  if (!all(required_names %in% names(.data))) {
+    stop("Percentile output columns are missing for ", .label, ".")
+  }
+
+  if (anyNA(.data[required_names])) {
+    stop("Percentile estimates or confidence intervals are missing for ", .label, ".")
+  }
+
+  if (any(!is.finite(as.matrix(.data[required_names])))) {
+    stop("Non-finite percentile results were found for ", .label, ".")
+  }
+
+  if (any(.data$pctl_income_q20 > .data$pctl_income_q50) ||
+      any(.data$pctl_income_q50 > .data$pctl_income_q80)) {
+    stop("Percentile estimates are out of order for ", .label, ".")
+  }
+
+  for (percentile in c("q20", "q50", "q80")) {
+    estimate <- .data[[paste0("pctl_income_", percentile)]]
+    lower <- .data[[paste0("pctl_income_", percentile, "_low")]]
+    upper <- .data[[paste0("pctl_income_", percentile, "_upp")]]
+
+    if (any(lower > estimate | estimate > upper)) {
+      stop("A confidence interval does not contain its estimate for ", .label, ".")
+    }
+  }
+}
+
+validate_percentile_results(results_all_state, "overall state")
+validate_percentile_results(results_all_national, "overall national")
+validate_percentile_results(results_subgroup_all_state, "subgroup all state")
+validate_percentile_results(results_subgroup_all_national, "subgroup all national")
+validate_percentile_results(results_race_state, "race/ethnicity state")
+validate_percentile_results(results_race_national, "race/ethnicity national")
+validate_percentile_results(results_gender_state, "gender state")
+validate_percentile_results(results_gender_national, "gender national")
+```
+
+### Review Income and Estimate Distributions
+
+The following summaries and plots cover every survey year being created. The
+national estimates are produced directly from household records, so the state
+distributions are a reasonableness comparison rather than components to sum.
+
+```{r}
+overall_income_distribution %>%
+  pivot_longer(
+    cols = c(p01, median, p99),
+    names_to = "distribution_statistic",
+    values_to = "income"
+  ) %>%
+  ggplot(aes(x = year, y = income, color = distribution_statistic)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(
+    title = "Overall ACS household income distribution by year",
+    x = "ACS year",
+    y = paste("Income in", params$inflation_year, "dollars"),
+    color = NULL
+  )
+
+subgroup_all_income_distribution %>%
+  pivot_longer(
+    cols = c(p01, median, p99),
+    names_to = "distribution_statistic",
+    values_to = "income"
+  ) %>%
+  ggplot(aes(x = year, y = income, color = distribution_statistic)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(
+    title = "5-year ACS household income distribution by year",
+    x = "ACS year",
+    y = paste("Income in", params$inflation_year, "dollars"),
+    color = NULL
+  )
+
+subgroup_income_distribution %>%
+  pivot_longer(
+    cols = c(p01, median, p99),
+    names_to = "distribution_statistic",
+    values_to = "income"
+  ) %>%
+  ggplot(
+    aes(
+      x = year,
+      y = income,
+      color = distribution_statistic,
+      group = interaction(subgroup, distribution_statistic)
+    )
+  ) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(subgroup_type ~ subgroup, scales = "free_y") +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(
+    title = "5-year ACS household income distribution by subgroup",
+    x = "ACS year",
+    y = paste("Income in", params$inflation_year, "dollars"),
+    color = NULL
+  )
+```
+
+The survey calculation functions are defined within this QMD. After all
+year-specific results and distribution summaries are retained, release the
+large CPI tables and function environments before longitudinal assembly.
+
+```{r}
+rm(
+  cpi_data,
+  cpi_tables,
+  alternate_factor,
+  read_income_sample,
+  prepare_income_data,
+  adjust_income_for_inflation,
+  count_sample_size,
+  calculate_income_quantiles,
+  summarise_income_distribution,
+  summarise_subgroup_distribution,
+  process_income_year
+)
+invisible(gc())
+```
+
+## Assemble Longitudinal Data and Assign Quality Flags
+
+Create complete state and national geography grids for all years in this run.
+Join the eligible estimates and sample-size results onto those grids so cells
+below the 30-record threshold remain present with missing estimates and
+quality flags. Subgroup files include the 5-year overall row (`All`) as well
+as their gender or race/ethnicity estimates, matching the existing income
+subgroup products.
+
+```{r}
+race_subgroups <- c(
+  "Black, Non-Hispanic",
+  "Hispanic",
+  "Other Races and Ethnicities",
+  "White, Non-Hispanic"
+)
+gender_subgroups <- c("Male", "Female")
+
+assemble_estimates <- function(
+  .base,
+  .sample_sizes,
+  .results,
+  .keys,
+  .national = FALSE
+) {
+  assembled <- .base %>%
+    left_join(.sample_sizes, by = .keys) %>%
+    left_join(
+      .results %>% select(-any_of(c("sample_n", "quality_flag"))),
+      by = .keys
+    )
+
+  if (.national) {
+    assembled <- assembled %>%
+      mutate(state = "00")
+  } else {
+    assembled <- assembled %>%
+      mutate(state = statefip)
+  }
+
+  assembled %>%
+    mutate(
+      pctl_income_20_quality = quality_flag,
+      pctl_income_50_quality = quality_flag,
+      pctl_income_80_quality = quality_flag
+    ) %>%
+    rename(
+      pctl_income_20 = pctl_income_q20,
+      pctl_income_20_lb = pctl_income_q20_low,
+      pctl_income_20_ub = pctl_income_q20_upp,
+      pctl_income_50 = pctl_income_q50,
+      pctl_income_50_lb = pctl_income_q50_low,
+      pctl_income_50_ub = pctl_income_q50_upp,
+      pctl_income_80 = pctl_income_q80,
+      pctl_income_80_lb = pctl_income_q80_low,
+      pctl_income_80_ub = pctl_income_q80_upp
+    ) %>%
+    select(-any_of(c("statefip", "sample_n", "quality_flag")))
+}
+
+format_income_output <- function(.data, .subgroups = FALSE) {
+  metric_columns <- c(
+    "pctl_income_20",
+    "pctl_income_20_lb",
+    "pctl_income_20_ub",
+    "pctl_income_20_quality",
+    "pctl_income_50",
+    "pctl_income_50_lb",
+    "pctl_income_50_ub",
+    "pctl_income_50_quality",
+    "pctl_income_80",
+    "pctl_income_80_lb",
+    "pctl_income_80_ub",
+    "pctl_income_80_quality"
+  )
+
+  if (.subgroups) {
+    .data %>%
+      select(year, state, subgroup_type, subgroup, all_of(metric_columns)) %>%
+      arrange(year, state, subgroup_type, subgroup)
+  } else {
+    .data %>%
+      select(year, state, all_of(metric_columns)) %>%
+      arrange(year, state)
+  }
+}
+
+overall_years <- as.integer(overall_years_to_process)
+subgroup_years <- as.integer(subgroup_years_to_process)
+
+state_all_base <- expand_grid(
+  year = overall_years,
+  statefip = state_fips
+)
+national_all_base <- tibble(year = overall_years)
+
+subgroup_all_state_base <- expand_grid(
+  year = subgroup_years,
+  statefip = state_fips
+)
+subgroup_all_national_base <- tibble(year = subgroup_years)
+
+race_state_base <- expand_grid(
+  year = subgroup_years,
+  statefip = state_fips,
+  subgroup_race = race_subgroups
+)
+race_national_base <- expand_grid(
+  year = subgroup_years,
+  subgroup_race = race_subgroups
+)
+gender_state_base <- expand_grid(
+  year = subgroup_years,
+  statefip = state_fips,
+  subgroup_gender = gender_subgroups
+)
+gender_national_base <- expand_grid(
+  year = subgroup_years,
+  subgroup_gender = gender_subgroups
+)
+
+metrics_income_state_all <- assemble_estimates(
+  state_all_base,
+  sample_sizes_all_state,
+  results_all_state,
+  c("year", "statefip")
+) %>%
+  format_income_output()
+
+metrics_income_national_all <- assemble_estimates(
+  national_all_base,
+  sample_sizes_all_national,
+  results_all_national,
+  "year",
+  .national = TRUE
+) %>%
+  format_income_output()
+
+subgroup_all_state <- assemble_estimates(
+  subgroup_all_state_base,
+  sample_sizes_subgroup_all_state,
+  results_subgroup_all_state,
+  c("year", "statefip")
+) %>%
+  mutate(subgroup_type = "all", subgroup = "All")
+
+subgroup_all_national <- assemble_estimates(
+  subgroup_all_national_base,
+  sample_sizes_subgroup_all_national,
+  results_subgroup_all_national,
+  "year",
+  .national = TRUE
+) %>%
+  mutate(subgroup_type = "all", subgroup = "All")
+
+metrics_income_state_gender <- bind_rows(
+  subgroup_all_state,
+  assemble_estimates(
+    gender_state_base,
+    sample_sizes_gender_state,
+    results_gender_state,
+    c("year", "statefip", "subgroup_gender")
+  ) %>%
+    mutate(subgroup_type = "gender") %>%
+    rename(subgroup = subgroup_gender)
+) %>%
+  format_income_output(.subgroups = TRUE)
+
+metrics_income_national_gender <- bind_rows(
+  subgroup_all_national,
+  assemble_estimates(
+    gender_national_base,
+    sample_sizes_gender_national,
+    results_gender_national,
+    c("year", "subgroup_gender"),
+    .national = TRUE
+  ) %>%
+    mutate(subgroup_type = "gender") %>%
+    rename(subgroup = subgroup_gender)
+) %>%
+  format_income_output(.subgroups = TRUE)
+
+metrics_income_state_race <- bind_rows(
+  subgroup_all_state,
+  assemble_estimates(
+    race_state_base,
+    sample_sizes_race_state,
+    results_race_state,
+    c("year", "statefip", "subgroup_race")
+  ) %>%
+    mutate(subgroup_type = "race-ethnicity") %>%
+    rename(subgroup = subgroup_race)
+) %>%
+  format_income_output(.subgroups = TRUE)
+
+metrics_income_national_race <- bind_rows(
+  subgroup_all_national,
+  assemble_estimates(
+    race_national_base,
+    sample_sizes_race_national,
+    results_race_national,
+    c("year", "subgroup_race"),
+    .national = TRUE
+  ) %>%
+    mutate(subgroup_type = "race-ethnicity") %>%
+    rename(subgroup = subgroup_race)
+) %>%
+  format_income_output(.subgroups = TRUE)
+```
+
+In single-year update mode, append the new year to each existing output and
+replace any rows for that same year. A full rebuild uses all listed survey
+years and does not depend on prior state/national files.
+
+```{r}
+income_final_dir <- here::here("03_opportunities-for-income", "final")
+
+if (!dir.exists(income_final_dir) &&
+    !dir.create(income_final_dir, recursive = TRUE)) {
+  stop("Could not create the income final-data directory.")
+}
+
+merge_existing_output <- function(.data, .filename, .key_cols) {
+  if (single_year_update == "No") {
+    return(.data)
+  }
+
+  output_path <- file.path(income_final_dir, .filename)
+
+  if (!file.exists(output_path)) {
+    stop(
+      "Cannot run a single-year update because the existing output is missing: ",
+      output_path,
+      ". Run a full rebuild first."
+    )
+  }
+
+  existing_data <- readr::read_csv(
+    output_path,
+    col_types = readr::cols(
+      .default = readr::col_guess(),
+      year = readr::col_integer(),
+      state = readr::col_character()
+    ),
+    show_col_types = FALSE
+  )
+
+  if (!identical(names(existing_data), names(.data))) {
+    stop("Existing output columns do not match the new state/national schema.")
+  }
+
+  bind_rows(existing_data, .data) %>%
+    group_by(across(all_of(.key_cols))) %>%
+    slice_tail(n = 1) %>%
+    ungroup() %>%
+    arrange(across(all_of(.key_cols)))
+}
+
+metrics_income_state_all <- merge_existing_output(
+  metrics_income_state_all,
+  "metrics_income_state_all_longitudinal.csv",
+  c("year", "state")
+)
+metrics_income_state_gender <- merge_existing_output(
+  metrics_income_state_gender,
+  "metrics_income_state_gender_longitudinal.csv",
+  c("year", "state", "subgroup_type", "subgroup")
+)
+metrics_income_state_race <- merge_existing_output(
+  metrics_income_state_race,
+  "metrics_income_state_race-ethnicity_longitudinal.csv",
+  c("year", "state", "subgroup_type", "subgroup")
+)
+metrics_income_national_all <- merge_existing_output(
+  metrics_income_national_all,
+  "metrics_income_national_all_longitudinal.csv",
+  c("year", "state")
+)
+metrics_income_national_gender <- merge_existing_output(
+  metrics_income_national_gender,
+  "metrics_income_national_gender_longitudinal.csv",
+  c("year", "state", "subgroup_type", "subgroup")
+)
+metrics_income_national_race <- merge_existing_output(
+  metrics_income_national_race,
+  "metrics_income_national_race-ethnicity_longitudinal.csv",
+  c("year", "state", "subgroup_type", "subgroup")
+)
+```
+
+## Validate and Export Final Data
+
+Check the full year-by-geography grids, including suppressed cells, before
+export. The state/national outputs use a two-digit state field; the national
+aggregate is identified by `"00"`.
+
+```{r}
+expected_overall_years <- if (single_year_update == "Yes") {
+  sort(unique(c(as.integer(all_overall_years), as.integer(params$year))))
+} else {
+  sort(unique(overall_years))
+}
+
+expected_subgroup_years <- if (single_year_update == "Yes") {
+  sort(unique(c(as.integer(all_subgroup_years), as.integer(params$subgroup_year))))
+} else {
+  sort(unique(subgroup_years))
+}
+
+expected_state_all_keys <- expand_grid(
+  year = expected_overall_years,
+  state = state_fips
+)
+expected_national_all_keys <- expand_grid(
+  year = expected_overall_years,
+  state = "00"
+)
+
+expected_state_subgroup_keys <- function(.years, .state_values, .type, .values) {
+  bind_rows(
+    expand_grid(
+      year = .years,
+      state = .state_values,
+      subgroup_type = "all",
+      subgroup = "All"
+    ),
+    expand_grid(
+      year = .years,
+      state = .state_values,
+      subgroup_type = .type,
+      subgroup = .values
+    )
+  )
+}
+
+expected_national_subgroup_keys <- function(.years, .type, .values) {
+  bind_rows(
+    expand_grid(
+      year = .years,
+      state = "00",
+      subgroup_type = "all",
+      subgroup = "All"
+    ),
+    expand_grid(
+      year = .years,
+      state = "00",
+      subgroup_type = .type,
+      subgroup = .values
+    )
+  )
+}
+
+expected_state_gender_keys <- expected_state_subgroup_keys(
+  expected_subgroup_years,
+  state_fips,
+  "gender",
+  gender_subgroups
+)
+expected_state_race_keys <- expected_state_subgroup_keys(
+  expected_subgroup_years,
+  state_fips,
+  "race-ethnicity",
+  race_subgroups
+)
+expected_national_gender_keys <- expected_national_subgroup_keys(
+  expected_subgroup_years,
+  "gender",
+  gender_subgroups
+)
+expected_national_race_keys <- expected_national_subgroup_keys(
+  expected_subgroup_years,
+  "race-ethnicity",
+  race_subgroups
+)
+
+validate_output_coverage <- function(.data, .expected_keys, .key_cols, .label) {
+  actual_keys <- .data %>%
+    select(all_of(.key_cols)) %>%
+    distinct()
+
+  if (anyDuplicated(.data[.key_cols])) {
+    stop("Duplicate output rows were found for ", .label, ".")
+  }
+
+  missing_keys <- anti_join(.expected_keys, actual_keys, by = .key_cols)
+  unexpected_keys <- anti_join(actual_keys, .expected_keys, by = .key_cols)
+
+  if (nrow(missing_keys) > 0 || nrow(unexpected_keys) > 0) {
+    stop("Geographic or subgroup coverage is incomplete for ", .label, ".")
+  }
+}
+
+validate_quality_flags <- function(.data, .label) {
+  for (percentile in c("20", "50", "80")) {
+    estimate <- .data[[paste0("pctl_income_", percentile)]]
+    lower <- .data[[paste0("pctl_income_", percentile, "_lb")]]
+    upper <- .data[[paste0("pctl_income_", percentile, "_ub")]]
+    quality <- .data[[paste0("pctl_income_", percentile, "_quality")]]
+
+    if (any(!is.na(quality) & quality != 1) ||
+        any(is.na(estimate) != is.na(lower)) ||
+        any(is.na(estimate) != is.na(upper)) ||
+        any(is.na(estimate) != is.na(quality))) {
+      stop("Suppression, confidence intervals, and quality flags do not align for ", .label, ".")
+    }
+  }
+}
+
+validate_output_coverage(
+  metrics_income_state_all,
+  expected_state_all_keys,
+  c("year", "state"),
+  "state overall"
+)
+validate_output_coverage(
+  metrics_income_national_all,
+  expected_national_all_keys,
+  c("year", "state"),
+  "national overall"
+)
+validate_output_coverage(
+  metrics_income_state_gender,
+  expected_state_gender_keys,
+  c("year", "state", "subgroup_type", "subgroup"),
+  "state gender"
+)
+validate_output_coverage(
+  metrics_income_national_gender,
+  expected_national_gender_keys,
+  c("year", "state", "subgroup_type", "subgroup"),
+  "national gender"
+)
+validate_output_coverage(
+  metrics_income_state_race,
+  expected_state_race_keys,
+  c("year", "state", "subgroup_type", "subgroup"),
+  "state race/ethnicity"
+)
+validate_output_coverage(
+  metrics_income_national_race,
+  expected_national_race_keys,
+  c("year", "state", "subgroup_type", "subgroup"),
+  "national race/ethnicity"
+)
+
+validate_quality_flags(metrics_income_state_all, "state overall")
+validate_quality_flags(metrics_income_national_all, "national overall")
+validate_quality_flags(metrics_income_state_gender, "state gender")
+validate_quality_flags(metrics_income_national_gender, "national gender")
+validate_quality_flags(metrics_income_state_race, "state race/ethnicity")
+validate_quality_flags(metrics_income_national_race, "national race/ethnicity")
+```
+
+Inspect year-by-year counts, missingness and estimate ranges. National
+percentiles are calculated from the national household records and are
+compared with the state range as a consistency check, not as an average of
+state percentiles.
+
+```{r}
+metrics_income_state_all %>%
+  group_by(year) %>%
+  summarise(
+    state_rows = n(),
+    suppressed = sum(is.na(pctl_income_20)),
+    minimum_p20 = min(pctl_income_20, na.rm = TRUE),
+    maximum_p80 = max(pctl_income_80, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+metrics_income_national_all %>%
+  group_by(year) %>%
+  summarise(
+    national_rows = n(),
+    suppressed = sum(is.na(pctl_income_20)),
+    p20 = first(pctl_income_20),
+    p50 = first(pctl_income_50),
+    p80 = first(pctl_income_80),
+    .groups = "drop"
+  )
+
+state_national_comparison <- bind_rows(
+  metrics_income_state_all %>%
+    select(year, pctl_income_20, pctl_income_50, pctl_income_80) %>%
+    pivot_longer(
+      cols = starts_with("pctl_income_"),
+      names_to = "percentile",
+      values_to = "income"
+    ) %>%
+    group_by(year, percentile) %>%
+    summarise(
+      state_minimum = min(income, na.rm = TRUE),
+      state_median = median(income, na.rm = TRUE),
+      state_maximum = max(income, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(source = "State range"),
+  metrics_income_national_all %>%
+    select(year, pctl_income_20, pctl_income_50, pctl_income_80) %>%
+    pivot_longer(
+      cols = starts_with("pctl_income_"),
+      names_to = "percentile",
+      values_to = "national_income"
+    ) %>%
+    mutate(source = "National estimate")
+)
+
+state_national_comparison %>%
+  filter(year == max(expected_overall_years)) %>%
+  ggplot(aes(x = percentile)) +
+  geom_linerange(
+    data = filter(state_national_comparison, source == "State range"),
+    aes(ymin = state_minimum, ymax = state_maximum),
+    color = "grey50"
+  ) +
+  geom_point(
+    data = filter(state_national_comparison, source == "State range"),
+    aes(y = state_median),
+    color = "steelblue",
+    size = 2
+  ) +
+  geom_point(
+    data = filter(state_national_comparison, source == "National estimate"),
+    aes(y = national_income),
+    color = "firebrick",
+    size = 3
+  ) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(
+    title = paste("State and national estimates,", max(expected_overall_years)),
+    x = "Income percentile",
+    y = paste("Income in", params$inflation_year, "dollars")
+  )
+```
+
+The legacy `evaluate_final_data()` helper accepts county/place-shaped data
+only. For its variable, year, subgroup, and confidence-interval checks, pass
+it a temporary evaluation copy with a sentinel `county = "000"` column.
+The exported state/national files do not contain this column; their actual
+geographic coverage is checked above.
+
+```{r}
+legacy_evaluation_data <- function(.data, .subgroups = FALSE) {
+  evaluation_data <- .data %>%
+    mutate(county = "000")
+
+  if (.subgroups) {
+    evaluation_data %>%
+      relocate(year, state, county, subgroup_type, subgroup)
+  } else {
+    evaluation_data %>%
+      relocate(year, state, county)
+  }
+}
+
+evaluate_income_output <- function(.data, .form_path, .subgroups = FALSE) {
+  expected_years_for_evaluation <- paste(
+    sort(unique(.data$year)),
+    collapse = ";"
+  )
+
+  form <- readr::read_csv(
+    here::here(.form_path),
+    skip = 2,
+    locale = readr::locale(encoding = "latin1"),
+    show_col_types = FALSE
+  ) %>%
+    janitor::clean_names() %>%
+    mutate(all_years_use_no_space = expected_years_for_evaluation)
+
+  if (.subgroups) {
+    expected_subgroups_for_evaluation <- paste(
+      sort(unique(.data$subgroup)),
+      collapse = ";"
+    )
+
+    form <- form %>%
+      mutate(
+        subgroup_values_include_all_and_use_no_space =
+          expected_subgroups_for_evaluation
+      )
+  }
+
+  temporary_form_path <- tempfile(
+    pattern = ".income-evaluation-",
+    tmpdir = dirname(here::here(.form_path)),
+    fileext = ".csv"
+  )
+  on.exit(unlink(temporary_form_path), add = TRUE)
+
+  writeLines(
+    c(
+      "Temporary evaluation form generated by the state/national QMD.",
+      "This file is removed after validation."
+    ),
+    temporary_form_path
+  )
+  readr::write_csv(
+    form,
+    temporary_form_path,
+    append = TRUE,
+    col_names = TRUE
+  )
+
+  evaluate_final_data(
+    data = legacy_evaluation_data(.data, .subgroups),
+    exp_form_path = file.path(
+      dirname(.form_path),
+      basename(temporary_form_path)
+    ),
+    geography = "county",
+    subgroups = .subgroups,
+    confidence_intervals = TRUE
+  )
+}
+
+evaluate_income_output(
+  metrics_income_state_all,
+  "99a_final-evaluation/evaluation_form_income_overall_county.csv"
+)
+evaluate_income_output(
+  metrics_income_national_all,
+  "99a_final-evaluation/evaluation_form_income_overall_county.csv"
+)
+evaluate_income_output(
+  metrics_income_state_gender,
+  "99a_final-evaluation/evaluation_form_income_gender_county.csv",
+  .subgroups = TRUE
+)
+evaluate_income_output(
+  metrics_income_national_gender,
+  "99a_final-evaluation/evaluation_form_income_gender_county.csv",
+  .subgroups = TRUE
+)
+evaluate_income_output(
+  metrics_income_state_race,
+  "99a_final-evaluation/evaluation_form_income_race_eth_county.csv",
+  .subgroups = TRUE
+)
+evaluate_income_output(
+  metrics_income_national_race,
+  "99a_final-evaluation/evaluation_form_income_race_eth_county.csv",
+  .subgroups = TRUE
+)
+```
+
+Write the six validated datasets as separate longitudinal files. The final
+state and national files use the same income variable names and subgroup
+conventions as the county products.
+
+```{r}
+write_csv(
+  metrics_income_state_all,
+  file.path(income_final_dir, "metrics_income_state_all_longitudinal.csv")
+)
+write_csv(
+  metrics_income_state_gender,
+  file.path(income_final_dir, "metrics_income_state_gender_longitudinal.csv")
+)
+write_csv(
+  metrics_income_state_race,
+  file.path(income_final_dir, "metrics_income_state_race-ethnicity_longitudinal.csv")
+)
+write_csv(
+  metrics_income_national_all,
+  file.path(income_final_dir, "metrics_income_national_all_longitudinal.csv")
+)
+write_csv(
+  metrics_income_national_gender,
+  file.path(income_final_dir, "metrics_income_national_gender_longitudinal.csv")
+)
+write_csv(
+  metrics_income_national_race,
+  file.path(income_final_dir, "metrics_income_national_race-ethnicity_longitudinal.csv")
+)
+```
