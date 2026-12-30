@@ -23,6 +23,10 @@ library(readxl)
 # increase the download timeout in case the internet is slow
 options(timeout = 120)
 
+# clean_names() looks for accented letters, and warns "unable to translate" when R
+# starts without UTF-8 (this can happen when Quarto renders outside of RStudio)
+if (!l10n_info()$`UTF-8`) Sys.setlocale("LC_CTYPE", "en_US.UTF-8")
+
 theme_set(theme_minimal())
 
 ```
@@ -83,7 +87,8 @@ qcew_urls <- tribble(
   "https://data.bls.gov/cew/data/files/2021/xls/2021_all_county_high_level.zip", 21,
   "https://data.bls.gov/cew/data/files/2022/xls/2022_all_county_high_level.zip", 22,
   "https://data.bls.gov/cew/data/files/2023/xls/2023_all_county_high_level.zip", 23,
-  "https://data.bls.gov/cew/data/files/2024/xls/2024_all_county_high_level.zip", 24
+  "https://data.bls.gov/cew/data/files/2024/xls/2024_all_county_high_level.zip", 24,
+  "https://data.bls.gov/cew/data/files/2025/xls/2025_all_county_high_level.zip", 25
 )
 
 walk2(
@@ -152,12 +157,14 @@ qcew_industry <- qcew_industry |>
 
 Some NAICS codes are combined into industries. We need to collapse these codes into industries. We average the weekly wages and sum establishment counts.
 
+We ignore missing establishment counts in the sum. A count can round down to zero (which we treat as missing) for an industry that still reports wages, such as the federal government in Loup County, Nebraska in 2024. Without `na.rm = TRUE`, the whole industry would lose its quality flag.
+
 ```{r}
 qcew_industry <- qcew_industry |>
   group_by(year, st, cnty, geo_id, subgroup) |>
   summarize(
     annual_average_weekly_wage = mean(annual_average_weekly_wage),
-    annual_average_establishment_count = sum(annual_average_establishment_count)
+    annual_average_establishment_count = sum(annual_average_establishment_count, na.rm = TRUE)
   ) |>
   ungroup()
 
@@ -258,11 +265,11 @@ qcew_industry |>
 
 ```
 
-We expect every county to be included 8 times (11 years x 8 industry types). Some counties are included fewer times and these are the usual suspects in Alaska, Connecticut, and South Dakota.
+We expect every county to be included once per year for each of the 8 industry types. Some counties are included fewer times and these are the usual suspects in Alaska, Connecticut, and South Dakota.
 
 ```{r}
 count(qcew_industry, state, county) |>
-  filter(n != 88) |>
+  filter(n != n_distinct(qcew_industry$year) * 8) |>
   print(n  = Inf)
 
 ```
@@ -283,6 +290,7 @@ We use several different years of Living Wage Institute data. Since we don't hav
 - We inflation adjust 2022 for 2021.
 - We use 2023 data. 
 - We use 2024 data.
+- We inflation adjust 2024 for 2025. We do not have a new Living Wage Institute data delivery for 2025.
 
 ```{r}
 #| message: false
@@ -369,6 +377,14 @@ living_wage_2024 <- read_excel(
 
 ```
 
+We do not have a new Living Wage Institute data delivery for 2025, so we carry the 2024 data forward and inflation adjust it below.
+
+```{r}
+living_wage_2025 <- living_wage_2024 |>
+  mutate(year = 2025)
+
+```
+
 ### Inflation Adjust
 
 We use the [CPI-U](https://www.bls.gov/regions/mid-atlantic/data/consumerpriceindexannualandsemiannual_table.htm) to inflation adjust the living wages values to different years. In all cases, the goal is to end up with nominal dollars.  
@@ -397,7 +413,8 @@ inflation_adjust <- function(data, qcew_year) {
     "2021" = 270.970,
     "2022" = 292.655,
     "2023" = 304.702,
-    "2024" = 313.689
+    "2024" = 313.689,
+    "2025" = 321.943
   )
   
   data |>
@@ -410,6 +427,8 @@ living_wage_2014_2018 <- inflation_adjust(data = living_wage_2014_2018, qcew_yea
 
 living_wage_2019_2022 <- inflation_adjust(data = living_wage_2019_2022, qcew_year = 2022)
 
+living_wage_2025 <- inflation_adjust(data = living_wage_2025, qcew_year = 2024)
+
 ```
 
 Combine all of the data into a series of living wage metrics.
@@ -419,7 +438,8 @@ living_wage <- bind_rows(
   living_wage_2014_2018,
   living_wage_2019_2022,
   living_wage_2023,
-  living_wage_2024
+  living_wage_2024,
+  living_wage_2025
 ) |>
   mutate(geo_id = paste0(state, county))
 
@@ -512,14 +532,15 @@ Greg and Kevin established the original data quality flag based on the number of
 
 - Greater than or equal to 30 is 1
 - Less than 30 is 3
+- Missing if the ratio is missing. BLS sometimes withholds a county's wages to protect confidentiality but still publishes its number of establishments. Without this rule, those counties would get a quality flag with no value.
 
 ```{r}
 combined_data <- combined_data |>
   mutate(
-    ratio_living_wage_quality = if_else(
-      condition = annual_average_establishment_count < 30,
-      true = 3,
-      false = 1
+    ratio_living_wage_quality = case_when(
+      is.na(ratio_living_wage) ~ NA,
+      annual_average_establishment_count < 30 ~ 3,
+      annual_average_establishment_count >= 30 ~ 1
     )
   )
 
@@ -583,24 +604,34 @@ write_csv(
 
 ## Evaluation
 
-```{r}
-source(here::here("functions", "testing", "evaluate_final_data.R"))
-```
+We run both evaluations for now. Both functions are named `evaluate_final_data()`, so we load each one right before we use it.
 
-## Run Evaluation Test
-
-Enter the information into the `evaluate_final_data` function. 
-
-In order to run the function, we fill out the relevant arguments. Living wage data does not have confidence intervals but includes one subgroup.
-
-County level data subgroup.
+The original evaluation checks the final data against an evaluation form.
 
 ```{r}
+source(here("functions", "testing", "evaluate_final_data.R"))
+
 evaluate_final_data(
   exp_form_path = "99a_final-evaluation/evaluation_form_living_wage_industry_county.csv",
-  data = final_data,  
+  data = final_data,
   geography = "county",
-  subgroups = TRUE, 
+  subgroups = TRUE,
+  confidence_intervals = FALSE
+)
+
+```
+
+The new evaluation checks the final data against the technical specification (`data/technical_specification/metrics_technical_spec_2026.csv`), which lists the years, subgroups, and range of values we expect.
+
+```{r}
+source(here("functions", "testing", "evaluate_final_data_checks.R"))
+
+evaluate_final_data(
+  metric_var = "ratio_living_wage",
+  data = final_data,
+  geo = "county",
+  subgroups = TRUE,
+  subgrp_type = c("all", "industry"),
   confidence_intervals = FALSE
 )
 
