@@ -54,7 +54,8 @@ ipums_repwt_college_aws <- function(extract_name, extract_date, extract_descript
     
     #If extract does not exist, create the extract using the IPUMS API. Note for college readiness we only need 19 and 20 year olds.
     usa_ext_umf <-
-      define_extract_usa(
+      define_extract_micro(
+        collection = "usa",
         description = extract_description,
         samples = c(survey),
         variables = list(
