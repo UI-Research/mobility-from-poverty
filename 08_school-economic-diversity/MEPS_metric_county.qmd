@@ -1,5 +1,5 @@
 ---
-title: "SHARE OF STUDENTS IN HIGH POVERTY SCHOOLS BY RACE/ETHNICITY (County Level)"
+title: "SHARE OF STUDENTS IN HIGH POVERTY SCHOOLS BY RACE/ETHNICITY (County, State, and National)"
 author: "Written originally by E Gutierrez and translated to R by JP Walsh"
 date: today
 format:
@@ -26,6 +26,8 @@ params:
 		Produces data for 2014-2022 (School Years 2014-15 through 2022-23)
 12/18/2026 
     Reproduces the results for existing years with MEPS 2.0
+12/22/2026 
+    Adds state and national results for 2014-2022 (last section)
 
 ## Housekeeping
 
@@ -383,4 +385,298 @@ write out final csv
 write_csv(meps_county_clean, paste0(here::here(), "/08_school-economic-diversity/data/final/meps_county_2014-", year_meps, ".csv"))
 ```
 
+## State and national results
 
+This section adds results for the 50 states and DC, and for the nation.
+
+We add up students from the same school-level data used for the counties (`ccd_merged_clean`), instead of averaging the county shares. Averaging would give a small county as much weight as a large one. Using one set of schools also means that the counties add up to their state, and the states add up to the nation.
+
+The definitions don't change from the county metric:
+
+- A high-poverty school has a MEPS poverty share of 20 percent or more.
+- Schools without a MEPS value stay in the denominator but are not counted as high poverty.
+- A school's state comes from its county code, not from the agency that runs it. This matters for Bureau of Indian Education schools, which are counted in the state where they are located.
+
+### Keep schools in the 50 states and DC
+
+The county file drops Puerto Rico and the other territories when it joins to the county crosswalk. There is no such join here, so we have to drop them ourselves. Territory schools have no MEPS value, so keeping them would add students to the national denominator and wrongly lower the national share, mostly for Hispanic students.
+
+```{r}
+states_and_dc <- unique(county$state)
+stopifnot(length(states_and_dc) == 51)
+
+schools_us <- ccd_merged_clean %>% 
+  filter(state %in% states_and_dc)
+```
+
+### Check what the school data leave out
+
+Schools without a county code were dropped above, so they are missing from the county, state and national results. Check that they are a small share of students in every year.
+
+```{r}
+ccd_merged %>% 
+  group_by(year) %>% 
+  summarise(share_students_no_county = sum(enrollment[is.na(county_code) | county_code == -2]) / sum(enrollment))
+```
+
+Check the share of students in schools without a MEPS value. These students count as not being in a high-poverty school, so a state with a large share here has a result that is too low.
+
+```{r}
+share_without_meps <- schools_us %>% 
+  group_by(year, state) %>% 
+  summarise(across(c(Black, Hispanic, White), 
+                   ~ sum(.x[is.na(meps_20)], na.rm = TRUE) / sum(.x, na.rm = TRUE)),
+            .groups = "drop") %>% 
+  pivot_longer(c(Black, Hispanic, White), names_to = "race", values_to = "share_no_meps")
+
+# Middle and highest state in each year
+share_without_meps %>% 
+  group_by(year, race) %>% 
+  summarise(median_state = median(share_no_meps), 
+            highest_state = max(share_no_meps), 
+            .groups = "drop")
+
+# States with the largest shares
+share_without_meps %>% 
+  arrange(desc(share_no_meps)) %>% 
+  head(15)
+```
+
+### Calculate the shares
+
+The steps are the same for states and for the nation. Only the grouping changes, so we write them once as a function.
+
+```{r}
+#' Calculate the share of students in high-poverty schools
+#'
+#' @description
+#' Adds up students across schools and divides the students in high-poverty
+#' schools by all students, for each race/ethnicity group.
+#'
+#' @param schools A data frame with one row per school and year, with the
+#'   enrollment (`Black`) and the high-poverty enrollment (`numerator_Black`) of
+#'   each group.
+#' @param ... Unquoted columns to group by: `year, state` for states and `year`
+#'   for the nation.
+#'
+#' @return A data frame with one row per group, with the enrollment, the
+#'   numerator, and the share for each race/ethnicity.
+calculate_meps_shares <- function(schools, ...) {
+  
+  schools %>% 
+    group_by(...) %>% 
+    # A few schools have no enrollment by race. We skip them with na.rm = TRUE. 
+    # Without it, one of these schools would make its whole state missing.
+    summarise(enrollment_black = sum(Black, na.rm = TRUE),
+              enrollment_hispanic = sum(Hispanic, na.rm = TRUE),
+              enrollment_white = sum(White, na.rm = TRUE),
+              numerator_black = sum(numerator_Black, na.rm = TRUE),
+              numerator_hispanic = sum(numerator_Hispanic, na.rm = TRUE),
+              numerator_white = sum(numerator_White, na.rm = TRUE),
+              .groups = "drop") %>% 
+    mutate(share_meps20_black = numerator_black / enrollment_black,
+           share_meps20_hispanic = numerator_hispanic / enrollment_hispanic,
+           share_meps20_white = numerator_white / enrollment_white)
+}
+
+meps_state <- calculate_meps_shares(schools_us, year, state)
+meps_national <- calculate_meps_shares(schools_us, year)
+```
+
+### Add quality flags
+
+We use the county rule, which is based on the number of students in the group. States have many more students than the cutoff of 30, so we expect a flag of 1 everywhere.
+
+```{r}
+#' Assign the quality flag from the number of students
+#'
+#' @param enrollment Numeric. Number of students in the race/ethnicity group.
+#'
+#' @return Numeric vector of 1, 2, 3, or `NA`, with the county cutoffs.
+quality_from_enrollment <- function(enrollment) {
+  case_when(enrollment >= 30 ~ 1,
+            enrollment >= 15 ~ 2,
+            enrollment > 0 ~ 3,
+            # No students means no share, so there is nothing to grade
+            TRUE ~ NA_real_)
+}
+
+#' Add the quality flags for the three race/ethnicity groups
+#'
+#' @param data The output of `calculate_meps_shares()`.
+#'
+#' @return `data` with one `_quality` column per share.
+add_quality_flags <- function(data) {
+  data %>% 
+    mutate(share_meps20_black_quality = quality_from_enrollment(enrollment_black),
+           share_meps20_hispanic_quality = quality_from_enrollment(enrollment_hispanic),
+           share_meps20_white_quality = quality_from_enrollment(enrollment_white))
+}
+
+meps_state <- add_quality_flags(meps_state)
+meps_national <- add_quality_flags(meps_national)
+```
+
+Look at the smallest group in any state, to see how far it is from the cutoff
+
+```{r}
+meps_state %>% 
+  summarise(across(starts_with("enrollment_"), min))
+```
+
+### Compare the national, state and county results
+
+**States and nation.** The states should add up to the nation exactly.
+
+```{r}
+state_sums <- meps_state %>% 
+  group_by(year) %>% 
+  summarise(across(c(starts_with("enrollment_"), starts_with("numerator_")), sum)) 
+
+national_counts <- meps_national %>% 
+  select(all_of(names(state_sums)))
+
+stopifnot(isTRUE(all.equal(state_sums, national_counts)))
+```
+
+**Counties and states.** The average of the county shares, weighted by the number of students, should equal the state share. This is only true when the county file includes all of the state's students. It can miss some in two cases: a county is missing because one of its schools has no enrollment by race, or a school's county code is not in the crosswalk for that year.
+
+So we first measure how many of each state's students are in the county file, and then compare the shares.
+
+```{r}
+#' Reshape the results to one row per year, geography and race
+#'
+#' @description
+#' We need this shape to compare the three groups across geographies at once.
+#'
+#' @param data A data frame with an `enrollment_` and a `share_meps20_` column
+#'   for each race/ethnicity.
+#'
+#' @return A data frame with the year and geography columns in `data`, `race`,
+#'   `enrollment` and `share_meps20`.
+make_long <- function(data) {
+  data %>% 
+    select(any_of(c("year", "state", "county")), 
+           matches("^(enrollment|share_meps20)_(black|hispanic|white)$")) %>% 
+    pivot_longer(matches("_(black|hispanic|white)$"), 
+                 names_to = c(".value", "race"), 
+                 names_pattern = "(enrollment|share_meps20)_(.*)")
+}
+
+state_long <- make_long(meps_state)
+national_long <- make_long(meps_national)
+
+county_totals <- meps_county_geo %>% 
+  rename(enrollment_hispanic = enrollment_hisp) %>% 
+  make_long() %>% 
+  filter(!is.na(share_meps20)) %>% 
+  group_by(year, state, race) %>% 
+  summarise(share_from_counties = weighted.mean(share_meps20, enrollment), 
+            students_in_counties = sum(enrollment),
+            .groups = "drop")
+
+county_state_comparison <- state_long %>% 
+  left_join(county_totals, by = c("year", "state", "race")) %>% 
+  mutate(share_students_covered = students_in_counties / enrollment,
+         gap = share_meps20 - share_from_counties)
+
+# States where the county file misses some students, starting with the largest gaps
+county_state_comparison %>% 
+  filter(share_students_covered < 1) %>% 
+  arrange(desc(abs(gap))) %>% 
+  select(year, state, race, share_students_covered, gap) %>% 
+  head(20)
+
+# Where the county file has all of the students, the shares should match exactly
+# (up to rounding error)
+fully_covered <- county_state_comparison %>% 
+  filter(share_students_covered == 1)
+
+nrow(fully_covered) / nrow(county_state_comparison)
+
+stopifnot(all(abs(fully_covered$gap) < 1e-8))
+```
+
+### Look at the results
+
+National share by year
+
+```{r}
+meps_national %>% 
+  select(year, share_meps20_black, share_meps20_hispanic, share_meps20_white)
+```
+
+States (boxes) around the nation (yellow points)
+
+```{r}
+ggplot(state_long, aes(x = factor(year), y = share_meps20)) +
+  geom_boxplot() +
+  geom_point(data = national_long, color = "#fdbf11", size = 2) +
+  facet_wrap(~ race) +
+  theme_minimal() +
+  labs(title = "Share of students in high-poverty schools", 
+       x = NULL, 
+       y = "Share of students")
+```
+
+Large changes from one year to the next. A state can move a lot when many of its schools are close to the 20 percent cutoff, so these are rows to look at and not necessarily errors.
+
+```{r}
+state_long %>% 
+  group_by(state, race) %>% 
+  arrange(year, .by_group = TRUE) %>% 
+  mutate(change = share_meps20 - lag(share_meps20)) %>% 
+  ungroup() %>% 
+  arrange(desc(abs(change))) %>% 
+  head(20)
+```
+
+### Run quality checks and write out
+
+Keep the final columns, in the same order as the county file. The national file has no `state` column.
+
+```{r}
+final_columns <- c("share_meps20_black", "share_meps20_black_quality",
+                   "share_meps20_hispanic", "share_meps20_hispanic_quality",
+                   "share_meps20_white", "share_meps20_white_quality")
+
+meps_state_clean <- meps_state %>% 
+  select(year, state, all_of(final_columns)) %>% 
+  arrange(year, state)
+
+meps_national_clean <- meps_national %>% 
+  select(year, all_of(final_columns)) %>% 
+  arrange(year)
+```
+
+Every year should have 51 state rows and 1 national row, with no missing values and all shares between 0 and 1
+
+```{r}
+stopifnot(all(count(meps_state_clean, year)$n == 51),
+          all(count(meps_national_clean, year)$n == 1),
+          !anyNA(meps_state_clean),
+          !anyNA(meps_national_clean),
+          all(between(state_long$share_meps20, 0, 1)))
+```
+
+Run the final evaluation function
+
+```{r}
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_meps_overall_state.csv",
+                data = meps_state_clean, geography = "state",
+                subgroups = FALSE, confidence_intervals = FALSE)
+
+evaluate_final_data(exp_form_path = "99a_final-evaluation/evaluation_form_meps_overall_national.csv",
+                data = meps_national_clean, geography = "national",
+                subgroups = FALSE, confidence_intervals = FALSE)
+```
+
+Write out the final csvs
+
+```{r}
+write_csv(meps_state_clean, here::here("08_school-economic-diversity", "data", "final", 
+                                       paste0("meps_state_2014-", year_meps, ".csv")))
+
+write_csv(meps_national_clean, here::here("08_school-economic-diversity", "data", "final", 
+                                          paste0("meps_national_2014-", year_meps, ".csv")))
+```
