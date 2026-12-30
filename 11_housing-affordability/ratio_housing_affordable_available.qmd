@@ -7,8 +7,8 @@ date-format: "MMM YYYY"
 params: 
   output_file: "placeholder.html"
   geography: "county"
-  county_years: !expr c(2014:2019, 2021:2023)
-  place_years: !expr c(2014:2019, 2021:2023)
+  county_years: !expr c(2014:2019, 2021:2024)
+  place_years: !expr c(2014:2019, 2021:2024)
 format: 
   html:
     toc: true
@@ -48,7 +48,7 @@ tibble::tribble(
 
 -   Some parallel approaches used to calculate housing affordability and availability make adjustments to what is considered affordable based on the number of bedrooms in the unit and based on the number of people in the household. At present, we do not make these adjustments
 
--   Unlike some other scripts and metrics in the Upward Mobility Metrics repository, this script produces two metrics. This is because these metrics, and the underlying data used to generate them, are closely interrelated. This script also produces estimates at two geographies (the place and county levels). To specify the intended geography, users need only change the `geography` variable in the YAML `params` section at the top of the document. Similarly, the years can be specified in the `params` section.
+-   Unlike some other scripts and metrics in the Upward Mobility Metrics repository, this script produces two metrics. This is because these metrics, and the underlying data used to generate them, are closely interrelated. This script produces estimates at the place and county levels and aggregates county-level counts for state and national estimates. To specify the intended place or county geography, users need only change the `geography` variable in the YAML `params` section at the top of the document. State and national calculations are produced when `geography` is set to "county". Similarly, the years can be specified in the `params` section.
 
 -   This analysis relies on 1-year American Community Survey (ACS) microdata from IPUMS. These data are used to generate estimates of housing units and households by income at the Public Use Microdata Area (PUMA) geography. We then attribute PUMA-level estimates to our geography of interest (either places or counties).
 
@@ -87,7 +87,7 @@ tibble::tribble(
 
 4.  [**Generate AMI indicators**]{.underline} for our vacant and occupied microdata that capture whether each household or housing unit is affordable and, separately, available at each of our three AMI thresholds
 
-5.  [**Aggregate and calculate metrics**]{.underline}, summarizing by county/place and combining the two datasets so that we have a single dataset with counts of households/units by affordability/availability
+5.  [**Aggregate and calculate metrics**]{.underline}, summarizing by county/place and combining the two datasets so that we have a single dataset with counts of households/units by affordability/availability, then aggregating county counts to calculate state and national metrics
 
 6.  [**Finalize and export the data**]{.underline}, creating data quality flags, applying data suppression for geographies with unreliable data, and clean and restructuring the data into its final form
 
@@ -124,12 +124,12 @@ geography = params$geography
 place_years = params$place_years %>% unlist()
 county_years = params$county_years %>% unlist()
 
-place_years_check = all(place_years %>% as.numeric %in% c(2014:2019, 2021:2023))
-county_years_check = all(county_years %>% as.numeric %in% c(2014:2019, 2021:2023))
+place_years_check = all(place_years %>% as.numeric %in% c(2014:2019, 2021:2024))
+county_years_check = all(county_years %>% as.numeric %in% c(2014:2019, 2021:2024))
 
 ## valid arguments for the geography parameter are "place" and "county"
 stopifnot(geography %in% c("place", "county"))
-## valid arguments for the place and county years parameters are 2014-2019 and 2021-2023
+## valid arguments for the place and county years parameters are 2014-2019 and 2021-2024
 stopifnot(all(c(place_years_check, county_years_check)))
 
 source(here("functions", "testing", "evaluate_final_data.R"))
@@ -726,6 +726,10 @@ In this section, we:
 
 -   Crosswalk the AMI thresholds to our geographies of interest
 
+HUD spreadsheets already saved in `11_housing-affordability/data/temp` are reused.
+If HUD blocks an automated download, open the reported URL in a browser and save
+the spreadsheet in that folder with its original filename, then rerun the document.
+
 ```{r}
 # Access via https://www.huduser.gov/portal/datasets/il.html#data_2022
 income_limits_urls_1 = c(
@@ -749,10 +753,22 @@ income_limits_urls = tibble(
 
 download_hud_income_limits = function(year, url) {
   filename = str_split(url, "/") %>% .[[1]] %>% .[[length(.)]]
-  download.file(url = url, destfile = here(temporary_data_path, filename), mode = "wb")
+  filepath = here(temporary_data_path, filename)
+
+  if (!file.exists(filepath) || file.size(filepath) == 0) {
+    download_status = download.file(url = url, destfile = filepath, mode = "wb")
+
+    if (download_status != 0 || !file.exists(filepath) || file.size(filepath) == 0) {
+      stop(
+        "HUD spreadsheet download failed for ", year, ". ",
+        "Open ", url, " in a browser, save the spreadsheet as ", filepath,
+        ", then rerun the document.",
+        call. = FALSE)
+    }
+  }
 
   # Import the data file as a dataframe
-  fmr_income_limits = readxl::read_excel(path = here(temporary_data_path, filename)) %>% 
+  fmr_income_limits = readxl::read_excel(path = filepath) %>%
     janitor::clean_names() %>%
     ## the name for the fips variable changes in the 2023 data
     {if (year == 2023) rename(., fips2010 = fips) else (.)} %>%
@@ -1049,35 +1065,88 @@ vacant_affordability_summed = vacant_affordability %>%
   ungroup() %>%
   rename("state" = "statefip")
 
+calculate_housing_metrics = function(data) {
+  data %>%
+    mutate(
+      ## share affordable and available
+      across(
+        .cols = matches("available"),
+        # available and affordable occupied units + all vacant units (by definition
+        # available) / all affordable units
+        .fns = ~ (
+          .x + ## available, occupied units
+          ## vacant units
+          get(str_c(cur_column() %>% str_replace("available", "affordable"), "_vacant"))) /
+          ## households at or below income level
+          get(str_replace(cur_column(), "available_level", "below")),
+        .names = "share_{.col}"),
+      ## all households
+      ## the sum of housing units -- both vacant and occupied -- that are affordable
+      ## at a given AMI level divided by the number of households below that AMI level
+      across(
+        .cols = c(matches("below"), -matches("quality")),
+        .fns = ~
+          (get(str_c(str_replace(cur_column(), "below", "affordable_level"))) +
+          get(str_c(str_replace(cur_column(), "below", "affordable_level"), "_vacant"))) / .x,
+        .names = "share_{.col %>% stringr::str_replace('below', 'affordable_level')}"))
+}
+
 ## here we (finally) combine our occupied and vacant data
 housing_summed = tidylog::left_join(
-    household_affordability_summed, 
-    vacant_affordability_summed, 
+    household_affordability_summed,
+    vacant_affordability_summed,
     by = c("state", geography, "year"),
-    relationship = "one-to-one") %>% 
+    relationship = "one-to-one") %>%
   ungroup() %>%
-  mutate(
-    ## share affordable and available
-    across(
-      .cols = matches("available"),
-      # available and affordable occupied units + all vacant units (by definition 
-      # available) / all affordable units
-      .fns = ~ (
-        .x + ## available, occupied units
-        ## vacant units
-        get(str_c(cur_column() %>% str_replace("available", "affordable"), "_vacant"))) / 
-        ## households at or below income level
-        get(str_replace(cur_column(), "available_level", "below")), 
-      .names = "share_{.col}"),
-    ## all households
-    ## the sum of housing units -- both vacant and occupied -- that are affordable
-    ## at a given AMI level divided by the number of households below that AMI level
-    across(
-      .cols = c(matches("below"), -matches("quality")),
-      .fns = ~ 
-        (get(str_c(str_replace(cur_column(), "below", "affordable_level"))) +
-        get(str_c(str_replace(cur_column(), "below", "affordable_level"), "_vacant"))) / .x,
-      .names = "share_{.col %>% stringr::str_replace('below', 'affordable_level')}")) 
+  calculate_housing_metrics()
+
+aggregate_housing_summed = function(data, grouping_variables) {
+  data %>%
+    select(-all_of(geography), -starts_with("share_")) %>%
+    group_by(across(all_of(c(grouping_variables, "year")))) %>%
+    summarize(across(where(is.numeric), ~ sum(.x, na.rm = TRUE))) %>%
+    ungroup() %>%
+    calculate_housing_metrics()
+}
+
+## use county totals so state and national estimates include housing outside places
+if (geography == "county") {
+  housing_state_summed = aggregate_housing_summed(
+    housing_summed,
+    grouping_variables = "state")
+
+  housing_national_summed = aggregate_housing_summed(
+    housing_summed,
+    grouping_variables = character())
+
+  test_that("state and national metrics use aggregated county counts", {
+    test_housing_summed = tibble(
+      state = c("01", "01", "02"),
+      county = c("001", "003", "005"),
+      year = "2024",
+      all_below_30ami = c(10, 30, 20),
+      all_available_level_30ami = c(2, 7, 10),
+      all_affordable_level_30ami = c(5, 15, 12),
+      all_affordable_level_30ami_vacant = c(1, 2, 3))
+
+    state_metrics = aggregate_housing_summed(
+      test_housing_summed,
+      grouping_variables = "state")
+    national_metrics = aggregate_housing_summed(
+      test_housing_summed,
+      grouping_variables = character())
+
+    expect_equal(
+      state_metrics %>%
+        filter(state == "01") %>%
+        pull(share_all_affordable_level_30ami),
+      23 / 40)
+    expect_equal(
+      national_metrics %>%
+        pull(share_all_available_level_30ami),
+      25 / 60)
+  })
+}
 ```
 
 ## Step 6: Finalize and export data
@@ -1106,27 +1175,32 @@ puma_interpolation_quality = list.files(here(temporary_data_path), full.names = 
 
 # combine minimum cell size standards (n = 30) with the puma interpolation quality 
 # scores to assign each cell a quality flag
-housing_summed_quality =  tidylog::left_join(
+apply_housing_quality_flags = function(data) {
+  data %>%
+    mutate(
+      ## if there are fewer than 30 unweighted observations, assign the quality variable
+      ## a score of one
+      across(
+        .cols = matches("quality"),
+        .fns = ~ if_else(.x < 30, 1, 0)),
+      ## if the quality score is 1, suppress the data (set the cell to NA), otherwise
+      ## assign the quality variable the value of the mean geographic allocation quality
+      ## variable
+      across(
+        .cols = matches("quality"),
+        .fns = ~ if_else(.x == 1, NA, puma_flag)))
+}
+
+housing_summed_quality = tidylog::left_join(
     housing_summed,
-    puma_interpolation_quality, 
+    puma_interpolation_quality,
     by = c("state", geography, "year"),
     relationship = "one-to-one") %>%
-  mutate(
-    ## if there are fewer than 30 unweighted observations, assign the quality variable 
-    ## a score of one
-    across(
-      .cols = matches("quality"),
-      .fns = ~ if_else(.x < 30, 1, 0)),
-    ## if the quality score is 1, suppress the data (set the cell to NA), otherwise
-    ## assign the quality variable the value of the mean geographic allocation quality 
-    ## variable 
-    across(
-      .cols = matches("quality"), 
-      .fns = ~ if_else(.x == 1, NA, puma_flag)))
+  apply_housing_quality_flags()
 
-# turn long for subgroup output
-housing_subgroups = housing_summed_quality %>%
-  select(state, !!geography, year, matches("share|quality")) %>% 
+format_housing_subgroups = function(housing_data, geography_columns, output_geography) {
+  housing_data %>%
+  select(all_of(c(geography_columns, "year")), matches("share|quality")) %>%
   ## rename columns to facilitate re-structuring
   rename_with(
     .cols = matches("quality"),
@@ -1182,21 +1256,53 @@ housing_subgroups = housing_summed_quality %>%
     .cols = matches("available"), 
     .fn = ~ str_replace(.x, "available", "affordable_available")) %>%
   select(
-    year, 
-    state, 
-    !!geography, 
-    subgroup_type, 
-    subgroup, 
+    year,
+    all_of(geography_columns),
+    subgroup_type,
+    subgroup,
     matches("share_affordable_[0-9]{2}_ami$"),
     matches("share_affordable_[0-9]{2}_ami_quality$"),
     matches("share_affordable_available.*ami$"),
     matches("share_affordable_available.*quality$")) %>%
-  arrange(state, .data[[geography]], subgroup, desc(year)) %>%
+  arrange(across(all_of(c(geography_columns, "subgroup"))), desc(year)) %>%
   ## due to crosswalking non-alignment, we drop south fulton georgia for 2018-2021
-  { if (geography == "place") filter(., ! (place == "72122" & state == "13" & (year %in% c(2018:2021)))) else . }
+  { if (output_geography == "place") filter(., ! (place == "72122" & state == "13" & (year %in% c(2018:2021)))) else . }
+}
+
+housing_subgroups = format_housing_subgroups(
+  housing_summed_quality,
+  geography_columns = c("state", geography),
+  output_geography = geography)
 
 housing_overall = housing_subgroups %>% 
   filter(subgroup == "All")
+
+if (geography == "county") {
+  ## state and national totals use complete county universes and do not require spatial allocation
+  housing_state_summed_quality = housing_state_summed %>%
+    mutate(puma_flag = 1) %>%
+    apply_housing_quality_flags()
+
+  housing_national_summed_quality = housing_national_summed %>%
+    mutate(puma_flag = 1) %>%
+    apply_housing_quality_flags()
+
+  housing_state_subgroups = format_housing_subgroups(
+    housing_state_summed_quality,
+    geography_columns = "state",
+    output_geography = "state")
+
+  housing_state_overall = housing_state_subgroups %>%
+    filter(subgroup == "All")
+
+  housing_national_subgroups = format_housing_subgroups(
+    housing_national_summed_quality,
+    geography_columns = character(),
+    output_geography = "national")
+
+  housing_national_overall = housing_national_subgroups %>%
+    filter(subgroup == "All")
+}
 
 housing_subgroups %>%
   colnames()
@@ -1214,6 +1320,24 @@ write_csv(
 write_csv(
   housing_subgroups,
   here("11_housing-affordability", "data", "final", str_c("housing_", geography, "_", years, "_subgroups.csv")))
+
+if (geography == "county") {
+  write_csv(
+    housing_state_overall,
+    here("11_housing-affordability", "data", "final", str_c("housing_state_", years, ".csv")))
+
+  write_csv(
+    housing_state_subgroups,
+    here("11_housing-affordability", "data", "final", str_c("housing_state_", years, "_subgroups.csv")))
+
+  write_csv(
+    housing_national_overall,
+    here("11_housing-affordability", "data", "final", str_c("housing_national_", years, ".csv")))
+
+  write_csv(
+    housing_national_subgroups,
+    here("11_housing-affordability", "data", "final", str_c("housing_national_", years, "_subgroups.csv")))
+}
 ```
 
 ## Step 7: Conduct quality checks
@@ -1236,23 +1360,38 @@ walk(
         `...3` = if_else(row_number > 3, years %>% str_replace_all("_", ";"), `...3`)) %>%
       write_csv(.x))
 
-test_that(
-  "The final data passes standardized QC checks", {
-    expect_no_error(
-      walk(
-        data_form_paths,
-        ~ evaluate_final_data(
-            exp_form_path = .,
-            data = housing_subgroups %>%
-              { if (str_detect(.x, "availability")) 
-                  select(., -matches("affordable_[0-9]{2}")) 
-                else select(., -matches("available"))} %>%
-              rename_with(
-                .cols = everything(),
-                .fn = ~ str_replace(.x, "ratio", "share")),
-            geography = geography,
-            subgroups = TRUE,
-            confidence_intervals = FALSE)))})
+check_housing_data = function(data, geography) {
+  walk(
+    data_form_paths,
+    function(exp_form_path) {
+      data_to_evaluate = if (str_detect(exp_form_path, "availability")) {
+        data %>% select(-matches("affordable_[0-9]{2}"))
+      } else {
+        data %>% select(-matches("available"))
+      }
+
+      evaluate_final_data(
+        exp_form_path = exp_form_path,
+        data = data_to_evaluate %>%
+          rename_with(
+            .cols = everything(),
+            .fn = ~ str_replace(.x, "ratio", "share")),
+        geography = geography,
+        subgroups = TRUE,
+        confidence_intervals = FALSE)
+    })
+}
+
+test_that("the final county/place data passes standardized QC checks", {
+  expect_no_error(check_housing_data(housing_subgroups, geography))
+})
+
+if (geography == "county") {
+  test_that("the final state and national data passes standardized QC checks", {
+    expect_no_error(check_housing_data(housing_state_subgroups, "state"))
+    expect_no_error(check_housing_data(housing_national_subgroups, "national"))
+  })
+}
 ```
 
 ### Data Assertions
