@@ -13,7 +13,7 @@ execute:
 editor_options: 
   chunk_output_type: console
 params:
-  year: "2023"
+  year: "2014"
 ---
 
 *Program for the creation of the Access to Pre-Kindergarten Upward Mobility Predictor at the County-level*
@@ -115,7 +115,7 @@ acs <- extract_ipums_aws(
 Look at the survey year of the IPUMS data. The survey year should match what was selected in the `extract_ipums()` function above.
 
 ```{r}
-count(acs, sample)
+count(acs, sample, multyear)
 ```
 
 Isolate the data to 3 and 4 year-olds. This is the age-range included in the pre-K calculation. Note: the replicate weights are limited to these ages during the data pull. 
@@ -139,7 +139,7 @@ repwts <- ipums_repwt_pre_k_aws(
   extract_description = paste0("Person replicate weights for Access to Preschool Metric Predictors. American Community Survey,", params$year, "(5-year)."),
   survey = acs_surveys
 )  %>% 
-  select(-cbserial, -cbpernum)
+  select(-cbserial, -cbpernum, -multyear)
 ```
 
 Look at the sample year of the IPUMS repwt data. The sample should align with the survey selected in the `ipums_repwt_pre_k_aws` function.
@@ -425,16 +425,16 @@ puma_county_crosswalk <- read_csv(
 Create a version with just unique counties for creating a version of the data that matches the UMF county list.
 
 ```{r}
-if(params$year < 2022){
+if(params$year >= 2022){
   county_list <- puma_county_crosswalk %>%
-    filter(crosswalk_period == "pre-2022") %>% 
+    filter(crosswalk_period == "2022") %>% 
     select(statefip, county) %>% 
     filter(statefip != 72) %>% 
     unique()
 
 }else{
   county_list <- puma_county_crosswalk %>% 
-  filter(crosswalk_period == "2022") %>% 
+  filter(crosswalk_period == "2012") %>% 
   select(statefip, county) %>% 
   filter(statefip != 72) %>% 
   unique()
@@ -447,15 +447,17 @@ if(params$year < 2022){
 Create a variable in the ACS data indicating whether the survey is pre or post-2022. This will be used to join on the correct crosswalk information.
 
 ```{r}
-acs_clean <- acs_clean %>% 
-  mutate(crosswalk_period = ifelse(year < 2022, "pre-2022", "2022"))
-
+if (params$year >= 2022) {
+  acs_clean <- acs_clean %>% mutate(crosswalk_period = "2022")
+} else {
+  acs_clean <- acs_clean %>% mutate(crosswalk_period = if_else(multyear < 2012, "2k", "2012"))
+}
 ```
 
-Check that the assignment worked. All years prior to 2022 should be designated "pre-2022".
+Check that the assignment worked. All years prior to 2022 should be designated "pre-2022" or "2k.
 
 ```{r}
-count(acs_clean, crosswalk_period, year)
+count(acs_clean, crosswalk_period, year, multyear)
 
 ```
 
@@ -491,6 +493,13 @@ count(acs_crosswalked, afact == 0)
 acs_crosswalked <- acs_crosswalked %>% 
   filter(afact > 0)
 
+```
+
+Update the crosswalk period so that it is uniform for 2014 subgroup data.
+
+```{r}
+acs_crosswalked <- acs_crosswalked %>% 
+  mutate(crosswalk_period = ifelse(crosswalk_period %in% c("2k"), "2012", crosswalk_period))
 ```
 
 Adjust the person weight to account for PUMA-to-county mapping (those where the PUMA is not entirely inside the county).
@@ -668,7 +677,7 @@ metrics_education_all <- results_all_expand %>%
     share_in_preschool_quality = if_else(
       is.na(share_in_preschool), 
       NA_real_,
-      geographic_allocation_quality
+      ceiling(geographic_allocation_quality)
     )
   )
 
@@ -898,6 +907,8 @@ if(params$year < 2022){
 
 Now create the metric quality variable. The `share_in_preschool_quality` variable combines information on the quality of the crosswalk and the sample size (effective sample) to create a final quality flag.
 
+For the 2014 5-year data, quality numbers are not always integers due to different quality between the 2k and 2012 crosswalks. We round these to the higher whole number so that the quality flags are consistent. 
+
 ```{r}
 
 metrics_education_sub <- metrics_education_sub %>% 
@@ -905,7 +916,7 @@ metrics_education_sub <- metrics_education_sub %>%
     share_in_preschool_quality = if_else(
       is.na(share_in_preschool), 
       NA_real_,
-      geographic_allocation_quality
+      ceiling(geographic_allocation_quality)
     )
   )
 

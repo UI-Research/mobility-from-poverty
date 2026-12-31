@@ -13,7 +13,7 @@ execute:
 editor_options: 
   chunk_output_type: console
 params:
-  year: "2023"
+  year: "2014"
   inflation_year: "2024"
 ---
 
@@ -127,7 +127,7 @@ acs_hh <- acs %>%
 Look at the distribution of survey samples in the data. The number of unique samples in the data should match the number of surveys selected in the `extract_ipums()` function above.
 
 ```{r}
-count(acs_hh, sample)
+count(acs_hh, sample, multyear)
 ```
 
 
@@ -144,7 +144,7 @@ repwts <- ipums_repwt_household_aws(
   Metric Predictors. American Community Survey,", params$year, "(5-year)."),
   survey = acs_surveys
 )  %>% 
-  select(-cbserial, -cbpernum)
+  select(-cbserial, -cbpernum, -multyear)
 
 ```
 
@@ -395,7 +395,7 @@ Create a version with just unique counties for creating a version of the data th
 ```{r}
 if(params$year < 2022){
   county_list <- puma_county_crosswalk %>%
-    filter(crosswalk_period == "pre-2022") %>% 
+    filter(crosswalk_period == "2012") %>% 
     select(statefip, county) %>% 
     filter(statefip != 72) %>% 
     unique()
@@ -414,16 +414,17 @@ if(params$year < 2022){
 Create a variable in the ACS data indicating whether the survey is pre or post-2022. This will be used to join on the correct crosswalk information.
 
 ```{r}
-acs_clean <- acs_clean %>% 
-  mutate(crosswalk_period = ifelse(year < 2022, "pre-2022", "2022"))
-
+if (params$year >= 2022) {
+  acs_clean <- acs_clean %>% mutate(crosswalk_period = "2022")
+} else {
+  acs_clean <- acs_clean %>% mutate(crosswalk_period = if_else(multyear < 2012, "2k", "2012"))
+}
 ```
 
 Check that the assignment worked. All years prior to 2022 should be designated "pre-2022".
 
 ```{r}
-count(acs_clean, crosswalk_period, year)
-
+count(acs_clean, crosswalk_period, year, multyear)
 ```
 
 Join the cleaned ACS data onto the crosswalk.
@@ -458,6 +459,13 @@ count(acs_crosswalked, afact == 0)
 acs_crosswalked <- acs_crosswalked %>% 
   filter(afact > 0)
 
+```
+
+Update the crosswalk period so that it is uniform for 2014 subgroup data.
+
+```{r}
+acs_crosswalked <- acs_crosswalked %>% 
+  mutate(crosswalk_period = ifelse(crosswalk_period %in% c("2k"), "2012", crosswalk_period))
 ```
 
 Adjust the household weight to account for PUMA-to-county mapping (those where the PUMA is not entirely inside the county).
@@ -816,23 +824,25 @@ Add a flag for data quality, this is a numeric variable between 1 and 3 with 1 r
 
 The data quality flag is based on the allocation of the PUMAs that make up a county, which comes from the crosswalk file, and the effective sample size of the county. When the effective sample size is less than 30 all records for that county will be reported as `NA`, including `pctl_income_quality`.
 
+For the 2014 5-year data, quality numbers are not always integers due to different quality between the 2k and 2012 crosswalks. We round these to the higher whole number so that the quality flags are consistent. 
+
 ```{r}
 metrics_income_sub <- metrics_income_sub %>% 
   mutate(
    pctl_income_20_quality = if_else(
       is.na(pctl_income_20), 
       NA_real_,
-      geographic_allocation_quality
+      ceiling(geographic_allocation_quality)
     ),
     pctl_income_50_quality = if_else(
       is.na(pctl_income_50), 
       NA_real_,
-      geographic_allocation_quality
+      ceiling(geographic_allocation_quality)
     ),
     pctl_income_80_quality = if_else(
       is.na(pctl_income_80), 
       NA_real_,
-      geographic_allocation_quality
+      ceiling(geographic_allocation_quality)
     )
   )
 ```
