@@ -1,0 +1,1655 @@
+---
+title: "State and National Voter Turnout 2016, 2020, and 2024"
+author: "Ridhi Purohit"
+date: "`r format(Sys.time(), '%B %d, %Y %H:%M')`"
+format:
+  html:
+    toc: true
+    toc-depth: 5
+    code-fold: show
+embed-resources: true
+execute: 
+  warning: false
+  message: false
+editor_options:
+  chunk_output_type: console
+---
+
+<style>
+@import url('https://fonts.googleapis.com/css?family=Lato&display=swap');
+</style>
+
+<link rel="stylesheet" href="//fonts.googleapis.com/css?family=Lato" />
+
+# Voter Turnout
+
+This metric is a state-level estimate of voter turnout. We use Presidential Election turnout as a measure of "Highest Office" for the numerator. We use the Citizen Voting Age Population (CVAP) for the denominator. 
+
+See the [United States Elections Project](https://election.lab.ufl.edu/voter-turnout/) for more information.
+
+**Process:**
+
+1. Calculate votes in the 2016/2020/2024 Presidential election
+2. Calculate the Citizen Voting Age Population
+3. Divide 1. by 2. to calculate voter turnout
+4. Add data quality flags
+5. Save the data
+
+This file reads the cleaned county files `data/temp/county_data_2016.csv`, `data/temp/county_data_2020.csv`, and `data/temp/county_data_2024.csv`. Those are written by `voter-turnout-2016.Rmd`, `voter-turnout-2020.Rmd`, and `voter-turnout-2024.qmd`, so render those county files before this one.
+
+```{r rmarkdown-setup, echo = FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+```{r setup}
+options(scipen = 999)
+
+library(tidyverse)
+library(urbnthemes)
+library(rvest)
+library(ggrepel)
+library(here)
+library(tidylog)
+library(tidycensus)
+library(httr)
+library(readxl)
+
+set_urbn_defaults(style = "print")
+
+# Check for required county data files early
+county_files <- here::here("21_political-participation",
+                           "data",
+                           "temp",
+                           paste0("county_data_", c(2016, 2020, 2024), ".csv"))
+
+if (!all(file.exists(county_files))) {
+  stop("Missing county data file(s): ",
+       paste(county_files[!file.exists(county_files)], collapse = ", "),
+       ". Render voter-turnout-2016.Rmd, voter-turnout-2020.Rmd, and voter-turnout-2024.qmd first.")
+}
+
+```
+
+## 1. Numerator
+
+### 1.1 MIT Election Data and Science Lab
+
+We use the MIT Election Data and Science Lab for state-level votes in the 2024 Presidential election ([data here](https://dataverse.harvard.edu/file.xhtml?fileId=13887042&version=10.1)). First, we download the data. 
+
+To download the data manually, go to [this link](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/42MVDX&version=10.1). On the right side of the page, click "Access Dataset" and under "Download Options" select "Original Format ZIP." If prompted, complete the License/Data Use Agreement by providing your name, email, institution, and position, and then click "Accept." Once you've downloaded the data, unzip the file and move it into the `21_political-participation/data/mit` directory.
+
+Alternatively, from the [landing page](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/42MVDX&version=10.1), scroll down to the file list and click on the download button (downward pointing arrow) for the CSV data file (e.g., `1976-2024-president.csv`). Select "Comma Separated Values" to download the data file directly. 
+
+```{r}
+# create a data folder for intermediate data files
+intermediate_files <- here::here("21_political-participation",
+                                 "data")
+
+if (!dir.exists(intermediate_files)) {
+  dir.create(intermediate_files)
+}
+
+# download the data from the Harvard dataverse and copy it to mit_directory
+mit_directory <- here::here("21_political-participation",
+                            "data",
+                            "mit")
+
+if (!dir.exists(mit_directory)) {
+  dir.create(mit_directory)
+}
+
+mit_data <- here::here("21_political-participation",
+                       "data",
+                       "mit",
+                       "1976-2024-president.csv")
+
+if (!file.exists(mit_data)) {
+  stop(paste0("No data file exists at: ", mit_data, ". Please download relevant file from Harvard dataverse."))
+}
+```
+
+Next we load and clean the data. 
+
+```{r}
+mit <- read_csv(here::here("21_political-participation",
+                           "data",
+                           "mit",
+                           "1976-2024-president.csv")) |>
+  rename(FIPS = state_fips) |>
+  mutate(FIPS = as.character(FIPS),
+         FIPS = str_pad(FIPS, width = 2, side = "left", pad = "0"))
+
+```
+
+Filter for year 2016, 2020, 2024 and keep only relevant variables.
+
+```{r}
+mit_2016 <- mit |>
+  tidylog::filter(year %in% c(2016)) |>
+  select(state, year, state_po, FIPS, candidatevotes, totalvotes) 
+
+mit_2020 <- mit |>
+  tidylog::filter(year %in% c(2020)) |>
+  select(state, year, state_po, FIPS, candidatevotes, totalvotes) 
+
+mit_2024 <- mit |>
+  tidylog::filter(year %in% c(2024)) |>
+  select(state, year, state_po, FIPS, candidatevotes, totalvotes) 
+```
+
+We check that all 50 states and the District of Columbia (51 total) appear in each yearly dataset, and whether any observations are missing or invalid (`NA` or zero `totalvotes`, `NA` `candidatevotes`, `NA` FIPS).
+
+```{r}
+expected_states <- tidycensus::fips_codes |>
+  filter(state_code < "60") |>
+  distinct(state_code, state) |>
+  mutate(FIPS = str_pad(state_code, 2, pad = "0")) |>
+  select(state_po = state, FIPS)
+
+check_state_data <- function(data) {
+  # Check the state data for completeness and validity
+  present <- data |>
+    distinct(state_po, FIPS)
+
+  cat("States present:", n_distinct(present$state_po), "of 51\n\n")
+
+  cat("Missing states:\n")
+  print(anti_join(expected_states, present, by = c("state_po", "FIPS")))
+
+  cat("\nMissing observations by variable:\n")
+  data |>
+    summarize(
+      across(everything(), ~ sum(is.na(.x)))
+    ) |>
+    pivot_longer(everything(), names_to = "variable", values_to = "n_missing") |>
+    print()
+
+  cat("\nRows with zero totalvotes:", sum(data$totalvotes == 0, na.rm = TRUE), "\n")
+
+  cat("\nRows with missing candidatevotes or totalvotes:\n")
+  data |>
+    filter(is.na(candidatevotes) | is.na(totalvotes)) |>
+    print(n = Inf)
+
+  cat("\nChecking if totalvotes is constant within each state:\n")
+  votes_per_state <- data |>
+    group_by(state_po, FIPS) |>
+    summarize(n_distinct_votes = n_distinct(totalvotes), .groups = 'drop')
+  
+  states_with_variation <- votes_per_state |>
+    filter(n_distinct_votes > 1)
+  
+  if (nrow(states_with_variation) > 0) {
+    cat("WARNING: States with varying totalvotes:\n")
+    print(states_with_variation)
+  } else {
+    cat("OK: totalvotes is constant within each state\n")
+  }
+}
+```
+
+::: {.panel-tabset}
+
+## 2016
+
+```{r}
+check_state_data(mit_2016)
+```
+
+## 2020
+
+```{r}
+check_state_data(mit_2020)
+```
+
+## 2024
+
+```{r}
+check_state_data(mit_2024)
+```
+
+:::
+
+For 2016 and 2020, for each state `candidatevotes` sum to the `totalvotes`, but for 2024, District of Columbia and New York have discrepancies. 
+
+::: {.panel-tabset}
+
+## 2016
+
+```{r}
+mit_2016 |>
+  group_by(state, FIPS) |>
+  summarize(candidatevotes = sum(candidatevotes),
+            totalvotes = max(totalvotes),
+            .groups = 'drop') |>
+  filter(totalvotes != candidatevotes)
+```
+
+## 2020
+
+```{r}
+mit_2020 |>
+  group_by(state, FIPS) |>
+  summarize(candidatevotes = sum(candidatevotes),
+            totalvotes = max(totalvotes),
+            .groups = 'drop') |>
+  filter(totalvotes != candidatevotes)
+```
+
+## 2024
+
+```{r}
+mit_2024 |>
+  group_by(state, FIPS) |>
+  summarize(candidatevotes = sum(candidatevotes),
+            totalvotes = max(totalvotes),
+            .groups = 'drop') |>
+  filter(totalvotes != candidatevotes)
+```
+
+:::
+
+It is not clear why the discrepancies occur for 2024 in District of Columbia and New York. The `candidatevotes` column also contains values for overvotes, undervotes, write-ins, void/scattering, and other non-candidate votes. For the voter turnout metric, we are interested in voter participation rather than the votes counted for specific candidates. Therefore, to clean the data, we drop the candidate votes from the dataset and keep unique rows. This results in one row per state.
+
+::: {.panel-tabset}
+
+## 2016
+
+```{r}
+mit_2016 |>
+  select(year, state, FIPS, totalvotes) |> 
+  unique() |> 
+  rename(votes = totalvotes)
+```
+
+## 2020
+
+```{r}
+mit_2020 |>
+  select(year, state, FIPS, totalvotes) |> 
+  unique() |> 
+  rename(votes = totalvotes)
+```
+
+## 2024
+
+```{r}
+mit_2024 |>
+  select(year, state, FIPS, totalvotes) |> 
+  unique() |> 
+  rename(votes = totalvotes)
+```
+
+:::
+
+#### Turnout comparisons
+
+We compare the aggregated totals to the state totals posted on Wikipedia and with totals published by the [Census](https://www.census.gov/data/tables/time-series/demo/voting-and-registration/p20-587.html).
+
+##### Wikipedia
+
+```{r}
+# Define state names for Wikipedia scraping
+state_names <- c(state.name[1:8],
+                 'District of Columbia',
+                 state.name[9:19],
+                 rep('subset', 2),
+                 state.name[20:27],
+                 rep('subset', 3),
+                 state.name[28:50])
+```
+
+```{r}
+# Web scraping function with retry logic for handling Wayback Machine rate limiting
+
+read_html_safe <- function(url, max_attempts = 5, delay = 3) {
+  for (attempt in 1:max_attempts) {
+    tryCatch({
+      return(read_html(url))
+    }, error = function(e) {
+      if (attempt < max_attempts) {
+        wait_time <- delay * attempt  # Increasing backoff: 3s, 6s, 9s, 12s, 15s
+        cat("Attempt", attempt, "failed. Waiting", wait_time, "seconds before retry...\n")
+        Sys.sleep(wait_time)
+      } else {
+        stop(paste("Failed to read URL after", max_attempts, "attempts:\n", 
+                   conditionMessage(e)))
+      }
+    })
+  }
+}
+```
+
+::: {.panel-tabset}
+
+## 2016
+This code scrapes the vote count from Wikipedia.
+
+```{r}
+# scrape data from Wikipedia with rvest
+wiki_2016 <- read_html_safe("https://web.archive.org/web/20230609222923/https://en.wikipedia.org/wiki/2016_United_States_presidential_election")
+
+wiki_votes_2016 <- wiki_2016 |>
+  html_elements("td:nth-child(22)") |>
+  html_text() |>
+  str_replace_all(",", "") |>
+  str_replace_all("\n", "") |>
+  str_trim() |>
+  as.numeric()
+
+if (length(wiki_votes_2016) != length(state_names)) {
+  stop("Wiki scrape returned ", length(wiki_votes_2016), " rows, expected ", length(state_names),
+       ". Selector may be invalid or page structure changed.")
+}
+
+state_votes_2016 <- tibble(state = state_names, wiki_votes = wiki_votes_2016) |>
+  tidylog::filter(state != "subset")
+
+if (nrow(state_votes_2016) != 51) {
+  stop("Expected 51 states + DC after filtering 'subset', got ", nrow(state_votes_2016))
+}
+
+rm(wiki_2016, wiki_votes_2016)
+
+# Wait before next request to avoid rate limiting
+Sys.sleep(8)
+```
+
+The totals are very close for most states. Small differences (<1-3%) are expected due to variations in reporting vote counts, write-in votes, spoiled ballots etc.
+
+```{r}
+# compare the scraped data to the MIT data
+mit_2016 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2016, by = "state") |>
+  mutate(ratio = mit_votes / wiki_votes,
+         diff = mit_votes - wiki_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, diff, ratio) |>
+  arrange(desc(abs(diff))) |>
+  knitr::kable(digits = 3)
+```
+
+The aggregated nationwide total from MIT is also very close to the Wikipedia total:
+
+```{r}
+cat("Wikipedia 2016 total:", state_votes_2016 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+cat("MIT 2016 total:", mit_2016 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+```
+
+## 2020
+
+This code scrapes the vote count from Wikipedia.
+
+```{r}
+# scrape data from Wikipedia with rvest and retry logic
+wiki_2020 <- read_html_safe("https://web.archive.org/web/20230629100426/https://en.wikipedia.org/wiki/2020_United_States_presidential_election")
+
+wiki_votes_2020 <- wiki_2020 |>
+  html_elements("td:nth-child(20)") |>
+  html_text() |>
+  str_replace_all(",", "") |>
+  str_replace_all("\n", "") |>
+  str_trim() |>
+  as.numeric()
+
+if (length(wiki_votes_2020) != length(state_names)) {
+  stop("Wiki scrape returned ", length(wiki_votes_2020), " rows, expected ", length(state_names),
+       ". Selector may be invalid or page structure changed.")
+}
+
+state_votes_2020 <- tibble(state = state_names, wiki_votes = wiki_votes_2020) |>
+  tidylog::filter(state != "subset")
+
+if (nrow(state_votes_2020) != 51) {
+  stop("Expected 51 states + DC after filtering 'subset', got ", nrow(state_votes_2020))
+}
+
+rm(wiki_2020, wiki_votes_2020)
+
+# Wait before next request to avoid rate limiting
+Sys.sleep(8)
+```
+
+The totals are very close for most states. Small differences (<1-3%) are expected due to variations in reporting vote counts, write-in votes, and spoiled ballots etc.
+
+
+```{r}
+# compare the scraped data to the MIT data
+mit_2020 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2020, by = "state") |>
+  mutate(ratio = mit_votes / wiki_votes,
+         diff = mit_votes - wiki_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, diff, ratio) |>
+  arrange(desc(abs(diff))) |>
+  knitr::kable(digits = 3)
+```
+
+The aggregated nationwide total from MIT is also very close to the Wikipedia total.
+
+```{r}
+cat("Wikipedia 2020 total:", state_votes_2020 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+cat("MIT 2020 total:", mit_2020 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+```
+
+## 2024
+
+This code scrapes the vote count from Wikipedia.
+
+```{r}
+# scrape data from Wikipedia with rvest and retry logic
+wiki_2024 <- read_html_safe("https://web.archive.org/web/20260301183408/https://en.wikipedia.org/wiki/2024_United_States_presidential_election")
+
+wiki_votes_2024 <- wiki_2024 |>
+  html_elements("td:nth-child(23)") |>
+  html_text() |>
+  str_replace_all(",", "") |>
+  str_replace_all("\n", "") |>
+  str_trim() |>
+  as.numeric()
+
+if (length(wiki_votes_2024) != length(state_names)) {
+  stop("Wiki scrape returned ", length(wiki_votes_2024), " rows, expected ", length(state_names),
+       ". Selector may be invalid or page structure changed.")
+}
+
+state_votes_2024 <- tibble(state = state_names, wiki_votes = wiki_votes_2024) |>
+  tidylog::filter(state != "subset")
+
+if (nrow(state_votes_2024) != 51) {
+  stop("Expected 51 states + DC after filtering 'subset', got ", nrow(state_votes_2024))
+}
+
+rm(wiki_2024, wiki_votes_2024)
+```
+
+The totals are very close for most states. Small differences (<1-3%) are expected due to variations in reporting vote counts, write-in votes, and spoiled ballots etc.
+
+```{r}
+# compare the scraped data to the MIT data
+mit_2024 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2024, by = "state") |>
+  mutate(ratio = mit_votes / wiki_votes,
+         diff = mit_votes - wiki_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, diff, ratio) |>
+  arrange(desc(abs(diff))) |>
+  knitr::kable(digits = 3)
+```
+
+The aggregated nationwide total from MIT is also close to the Wikipedia total.
+
+```{r}
+cat("Wikipedia 2024 total:", state_votes_2024 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+cat("MIT 2024 total:", mit_2024 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+```
+
+:::
+
+
+##### Census 
+
+The Census Bureau reports [voter turnout estimates from the Current Population Survey](https://www.census.gov/library/publications/time-series/p20.html). The census releases the "P20" table every two years following national level elections. 
+
+> Since 1964, the U.S. Census Bureau has fielded the Voting and Registration supplement to the CPS every 2 years in November. While the Census Bureau has collected voting and registration data since 1964, the CPS has gathered  citizenship data for congressional voting only since 1978. The CPS is the only source of voting and registration data produced by the U.S. Census Bureau.
+
+::: {.panel-tabset}
+
+## 2016
+
+```{r}
+#Specify the URL of the Excel file from the Census website for 2016
+excel_url_2016 <- "https://www2.census.gov/programs-surveys/cps/tables/p20/580/table04a.xlsx"
+
+#Download the file to a temporary location
+httr::GET(excel_url_2016, httr::write_disk(tf <- tempfile(fileext = ".xlsx")))
+
+#Read the data from the temporary file into a data frame
+census_2016 <- readxl::read_xlsx(tf, skip = 3) |>
+  select(state = STATE, voting_age_pop = `Total Population`, census_votes = Voted) |>
+  filter(!state %in% c("UNITED STATES", NA_character_),
+         !is.na(census_votes)) |>
+  mutate(state = str_to_title(state),
+         state = ifelse(str_detect(state, "District"), "District of Columbia", state),
+         census_votes = as.numeric(census_votes) * 1000,
+         voting_age_pop = as.numeric(voting_age_pop) * 1000)
+```
+
+Compare census estimates to Wikipedia and MIT data. The census vote counts show more variability and often do not directionally agree with the Wikipedia votes.
+
+```{r}
+mit_2016 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2016, by = "state") |>
+  left_join(census_2016, by = "state") |>
+  mutate(mit_wiki_ratio = mit_votes / wiki_votes,
+         mit_census_ratio = mit_votes / census_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, census_votes, mit_wiki_ratio, mit_census_ratio) |>
+  arrange(mit_wiki_ratio) |>
+  knitr::kable(digits = 3)
+```
+
+Overall the census shows close to 0.8 million more votes than both the MIT and Wikipedia data.
+
+```{r}
+cat("Census 2016 total:", census_2016 |> summarize(sum(census_votes, na.rm = TRUE)) |> pull(), "\n")
+cat("MIT 2016 total:", mit_2016 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+cat("Wiki 2016 total:", state_votes_2016 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+```
+
+## 2020
+
+```{r}
+# Download and read 2020 Census voting data
+excel_url_2020 <- "https://www2.census.gov/programs-surveys/cps/tables/p20/585/table04a.xlsx"
+
+#Download the file to a temporary location
+httr::GET(excel_url_2020, httr::write_disk(tf <- tempfile(fileext = ".xlsx")))
+
+#Read the data from the temporary file into a data frame
+census_2020 <- readxl::read_xlsx(tf, skip = 3) |>
+  select(state = STATE, voting_age_pop = `Total population`, census_votes = Voted) |>
+  filter(!state %in% c("UNITED STATES", NA_character_),
+         !is.na(census_votes)) |>
+  mutate(state = str_to_title(state),
+         state = ifelse(str_detect(state, "District"), "District of Columbia", state),
+         census_votes = as.numeric(census_votes) * 1000,
+         voting_age_pop = as.numeric(voting_age_pop) * 1000)
+```
+
+Compare census estimates to Wikipedia and MIT data. The census vote counts show more variability and often do not directionally agree with the Wikipedia votes.
+
+```{r}
+mit_2020 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2020, by = "state") |>
+  left_join(census_2020, by = "state") |>
+  mutate(mit_wiki_ratio = mit_votes / wiki_votes,
+         mit_census_ratio = mit_votes / census_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, census_votes, mit_wiki_ratio, mit_census_ratio) |>
+  arrange(mit_wiki_ratio) |>
+  knitr::kable(digits = 3)
+```
+
+Overall the census shows ~3.9 million less votes than both the MIT and Wikipedia data.
+
+```{r}
+cat("Census 2020 total:", census_2020 |> summarize(sum(census_votes, na.rm = TRUE)) |> pull(), "\n")
+cat("MIT 2020 total:   ", mit_2020 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+cat("Wiki 2020 total:  ", state_votes_2020 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+```
+
+## 2024
+
+```{r}
+# Download and read 2024 Census voting data
+excel_url_2024 <- "https://www2.census.gov/programs-surveys/cps/tables/p20/587/vote04a_2024.xlsx"
+
+#Download the file to a temporary location
+httr::GET(excel_url_2024, httr::write_disk(tf <- tempfile(fileext = ".xlsx")))
+
+#Read the data from the temporary file into a data frame
+census_2024 <- readxl::read_xlsx(tf, skip = 3) |>
+  select(state = Characteristic, voting_age_pop = `Total population`, census_votes = Voted) |>
+  filter(!state %in% c("UNITED STATES", NA_character_),
+         !is.na(census_votes)) |>
+  mutate(state = str_to_title(state),
+         state = ifelse(str_detect(state, "District"), "District of Columbia", state),
+         census_votes = as.numeric(census_votes) * 1000,
+         voting_age_pop = as.numeric(voting_age_pop) * 1000)
+```
+
+Compare census estimates to Wikipedia and MIT data. The census vote counts show more variability and often do not directionally agree with the Wikipedia votes.
+
+```{r}
+mit_2024 |>
+  group_by(state, state_po) |>
+  summarize(mit_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  mutate(state = str_to_title(state),
+         state = str_replace(state, "^District Of Columbia$", "District of Columbia")) |>
+  left_join(state_votes_2024, by = "state") |>
+  left_join(census_2024, by = "state") |>
+  mutate(mit_wiki_ratio = mit_votes / wiki_votes,
+         mit_census_ratio = mit_votes / census_votes) |>
+  select(state, state_po, mit_votes, wiki_votes, census_votes, mit_wiki_ratio, mit_census_ratio) |>
+  arrange(mit_wiki_ratio) |>
+  knitr::kable(digits = 3)
+```
+
+Overall the census shows close to 1 million less votes than both the MIT and Wikipedia data.
+
+```{r}
+cat("Census 2024 total:", census_2024 |> summarize(sum(census_votes, na.rm = TRUE)) |> pull(), "\n")
+cat("MIT 2024 total:   ", mit_2024 |> group_by(state_po) |> summarize(v = max(totalvotes), .groups = 'drop') |> summarize(sum(v)) |> pull(), "\n")
+cat("Wiki 2024 total:  ", state_votes_2024 |> summarize(sum(wiki_votes)) |> pull(), "\n")
+```
+
+:::
+
+The Census Bureau data typically shows more variability than MIT and Wikipedia sources, with differences often exceeding 1 million votes nationally.
+
+##### Validation: State-level aggregation from county data
+
+As a data validation check, we compare state-level votes derived directly from the state-level MIT dataset with state-level totals aggregated from MIT's county-level data in the Political Participation metric's county-level files. This allows us to check consistency between the two data sources.
+
+::: {.panel-tabset}
+
+## 2016
+
+Load cleaned county data and aggregate to state level.
+
+```{r}
+county_data_2016 <- read_csv(here::here("21_political-participation", 
+                                        "data", 
+                                        "temp",
+                                        "county_data_2016.csv"),
+                             col_types = cols(state = col_character(), county = col_character()))
+
+# Aggregate county data to state
+county_agg_2016 <- county_data_2016 |>
+  group_by(state) |>
+  summarize(county_votes = sum(votes, na.rm = TRUE),
+            .groups = 'drop')
+
+# Get direct state-level data
+state_direct_2016 <- mit_2016 |>
+  group_by(FIPS) |>
+  summarize(state_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop')
+
+# Rename for comparison
+state_direct_2016 <- state_direct_2016 |>
+  rename(state = FIPS)
+
+# Compare votes using full_join to catch missing states in either source
+comparison_2016 <- county_agg_2016 |>
+  full_join(state_direct_2016, by = "state") |>
+  mutate(votes_diff = abs(state_votes - county_votes),
+         pct_diff = (votes_diff / state_votes) * 100)
+
+cat("2016 Vote Discrepancies (> 100 votes):\n")
+comparison_2016 |>
+  filter(votes_diff > 100 | is.na(state_votes) | is.na(county_votes)) |>
+  select(state, state_votes, county_votes, votes_diff, pct_diff) |>
+  arrange(desc(votes_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with vote discrepancies > 100:", 
+    sum(comparison_2016$votes_diff > 100, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_votes):", 
+    sum(is.na(comparison_2016$county_votes)), "\n")
+
+cat("States missing from state data (NA state_votes):", 
+    sum(is.na(comparison_2016$state_votes)), "\n")
+```
+
+For 2016 county-level voter turnout, Alaska (FIPS 02) was entirely dropped from the county-level analysis, so there's no comparable data. Both Missouri (FIPS 29) and Washington (53) exhibit substantial discrepancies of 4.62% and 3.25%, which aligns with known data quality issues flagged in the 2016 county analysis. Bedford County, Virginia (51515) was missing `candidatevotes` in the 2016 county data, which may contribute to the discrepancy seen here. Additionally, Arizona (FIPS 04) shows a data quality concern where county-level votes exceed state-level votes, suggesting possible aggregation or reporting issues.
+
+## 2020
+
+Load cleaned county data and aggregate to state level.
+
+```{r}
+county_data_2020 <- read_csv(here::here("21_political-participation", 
+                                        "data", 
+                                        "temp",
+                                        "county_data_2020.csv"),
+                             col_types = cols(state = col_character(), county = col_character()))
+
+# Aggregate county data to state
+county_agg_2020 <- county_data_2020 |>
+  group_by(state) |>
+  summarize(county_votes = sum(votes, na.rm = TRUE),
+            .groups = 'drop')
+
+# Get direct state-level data
+state_direct_2020 <- mit_2020 |>
+  group_by(FIPS) |>
+  summarize(state_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop')
+
+# Rename for comparison
+state_direct_2020 <- state_direct_2020 |>
+  rename(state = FIPS)
+
+# Compare votes using full_join to catch missing states in either source
+comparison_2020 <- county_agg_2020 |>
+  full_join(state_direct_2020, by = "state") |>
+  mutate(votes_diff = abs(state_votes - county_votes),
+         pct_diff = (votes_diff / state_votes) * 100)
+
+cat("2020 Vote Discrepancies (> 100 votes):\n")
+comparison_2020 |>
+  filter(votes_diff > 100 | is.na(state_votes) | is.na(county_votes)) |>
+  select(state, state_votes, county_votes, votes_diff, pct_diff) |>
+  arrange(desc(votes_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with vote discrepancies > 100:", 
+    sum(comparison_2020$votes_diff > 100, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_votes):", 
+    sum(is.na(comparison_2020$county_votes)), "\n")
+
+cat("States missing from state data (NA state_votes):", 
+    sum(is.na(comparison_2020$state_votes)), "\n")
+```
+
+For 2020 county-level voter turnout, Alaska was entirely dropped from county-level analysis as it's reported as districts rather than counties. Missouri exhibits a substantial 4.52% discrepancy, consistent with known data quality issues in Missouri's voting reporting. Most other states show minor differences (<1%), suggesting that data aggregation between state and county sources is generally consistent.
+
+## 2024
+
+Load cleaned county data and aggregate to state level.
+
+```{r}
+county_data_2024 <- read_csv(here::here("21_political-participation", 
+                                        "data", 
+                                        "temp",
+                                        "county_data_2024.csv"),
+                             col_types = cols(state = col_character(), county = col_character()))
+
+# Aggregate county data to state
+county_agg_2024 <- county_data_2024 |>
+  group_by(state) |>
+  summarize(county_votes = sum(votes, na.rm = TRUE),
+            .groups = 'drop')
+
+# Get direct state-level data
+state_direct_2024 <- mit_2024 |>
+  group_by(FIPS) |>
+  summarize(state_votes = max(totalvotes, na.rm = TRUE), .groups = 'drop')
+
+# Rename for comparison
+state_direct_2024 <- state_direct_2024 |>
+  rename(state = FIPS)
+
+# Compare votes using full_join to catch missing states in either source
+comparison_2024 <- county_agg_2024 |>
+  full_join(state_direct_2024, by = "state") |>
+  mutate(votes_diff = abs(state_votes - county_votes),
+         pct_diff = (votes_diff / state_votes) * 100)
+
+cat("2024 Vote Discrepancies (> 100 votes):\n")
+comparison_2024 |>
+  filter(votes_diff > 100 | is.na(state_votes) | is.na(county_votes)) |>
+  select(state, state_votes, county_votes, votes_diff, pct_diff) |>
+  arrange(desc(votes_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with vote discrepancies > 100:", 
+    sum(comparison_2024$votes_diff > 100, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_votes):", 
+    sum(is.na(comparison_2024$county_votes)), "\n")
+
+cat("States missing from state data (NA state_votes):", 
+    sum(is.na(comparison_2024$state_votes)), "\n")
+```
+
+For 2024 county-level voter turnout, Alaska was entirely dropped from county-level analysis as it's reported as districts rather than counties. Missouri exhibits a substantial 4.15% discrepancy, consistent with known data quality issues in Missouri's voting reporting. Arizona shows a data quality concern where county-level votes exceed state-level votes, mirroring the same issue in 2016. Maine shows an unexpected 2.09% discrepancy, a significant increase from 2020's 0.697%. Other discrepancies are <1.5% and likely reflect routine rounding and aggregation differences.
+
+:::
+
+## 2. Denominator
+
+### Calculate
+
+The denominator for the analysis should be the total age-eligible citizen population ([data here](https://www.census.gov/programs-surveys/decennial-census/about/voting-rights/cvap.html)).
+
+The US Census Bureau creates special tabulations of the ACS that include state-level estimates of the total number of United States citizens 18 years of age or older. The variable of interest is `CVAP_EST`.
+
+> CVAP_EST: The rounded estimate of the total number of United States citizens 18 years of age or older for that geographic area and group.
+
+::: {.panel-tabset}
+
+## 2016
+
+If the 2012-2016 CVAP data are not downloaded, we download and unzip them.
+
+```{r}
+cvap_zip_2016 <- here::here("21_political-participation", 
+                            "data",
+                            "CVAP_2012-2016_ACS_csv_files.zip")
+
+cvap_data_2016 <- here::here("21_political-participation", 
+                             "data",
+                             "CVAP_2012-2016_ACS_csv_files")
+
+if (!file.exists(cvap_data_2016)) {
+  
+  download.file(url = "https://www2.census.gov/programs-surveys/decennial/rdo/datasets/2016/2016-cvap/CVAP_2012-2016_ACS_csv_files.zip",
+                destfile = cvap_zip_2016)
+  
+  unzip(zipfile = cvap_zip_2016,
+        exdir = cvap_data_2016)
+  
+  file.remove(cvap_zip_2016)
+}
+```
+
+Load and clean the 2016 state-level CVAP data.
+
+```{r}
+cvap_2016 <- read_csv(here::here("21_political-participation", 
+                                 "data",
+                                 "CVAP_2012-2016_ACS_csv_files", 
+                                 "State.csv"))
+
+cvap_2016 <- cvap_2016 |>
+  tidylog::filter(LNTITLE == "Total") |>
+  select(-LNTITLE, -LNNUMBER)
+
+cvap_2016 <- cvap_2016 |>
+  mutate(state = str_sub(string = GEOID, start = 8, end = 9)) |>
+  tidylog::filter(state != "72") |>
+  select(state,
+         cvap = CVAP_EST,
+         cvap_moe = CVAP_MOE)
+```
+
+Validate 2016 CVAP by comparing state-level totals with county-level aggregates.
+
+```{r}
+# Aggregate county CVAP to state
+county_cvap_agg_2016 <- county_data_2016 |>
+  group_by(state) |>
+  summarize(county_cvap = sum(cvap, na.rm = TRUE),
+            .groups = 'drop')
+
+# Compare with direct state-level CVAP
+cvap_comparison_2016 <- county_cvap_agg_2016 |>
+  full_join(cvap_2016, by = "state") |>
+  mutate(cvap_diff = abs(cvap - county_cvap))
+
+cat("2016 CVAP Discrepancies (> 1000):\n")
+cvap_comparison_2016 |>
+  filter(cvap_diff > 1000 | is.na(cvap) | is.na(county_cvap)) |>
+  select(state, cvap, county_cvap, cvap_diff) |>
+  arrange(desc(cvap_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with CVAP discrepancies > 1000:", 
+    sum(cvap_comparison_2016$cvap_diff > 1000, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_cvap):", 
+    sum(is.na(cvap_comparison_2016$county_cvap)), "\n")
+
+cat("States missing from state data (NA cvap):", 
+    sum(is.na(cvap_comparison_2016$cvap)), "\n")
+```
+
+## 2020
+
+If the 2016-2020 CVAP data are not downloaded, we download and unzip them.
+
+```{r}
+cvap_zip_2020 <- here::here("21_political-participation", 
+                            "data",
+                            "CVAP_2016-2020_ACS_csv_files.zip")
+
+cvap_data_2020 <- here::here("21_political-participation", 
+                             "data",
+                             "CVAP_2016-2020_ACS_csv_files")
+
+if (!file.exists(cvap_data_2020)) {
+
+  download.file(url = "https://www2.census.gov/programs-surveys/decennial/rdo/datasets/2020/2020-cvap/CVAP_2016-2020_ACS_csv_files.zip",
+                destfile = cvap_zip_2020)
+
+  unzip(zipfile = cvap_zip_2020,
+        exdir = cvap_data_2020)
+
+  file.remove(cvap_zip_2020)
+}
+```
+
+Load and clean the 2020 state-level CVAP data.
+
+```{r}
+cvap_2020 <- read_csv(here::here("21_political-participation",
+                                 "data",
+                                 "CVAP_2016-2020_ACS_csv_files",
+                                 "State.csv"))
+
+cvap_2020 <- cvap_2020 |>
+  tidylog::filter(lntitle == "Total") |>
+  select(-lntitle, -lnnumber)
+
+cvap_2020 <- cvap_2020 |>
+  mutate(state = str_sub(string = geoid, start = 10, end = 11)) |>
+  tidylog::filter(state != "72") |>
+  select(state,
+         cvap = cvap_est,
+         cvap_moe)
+```
+
+Validate 2020 CVAP by comparing state-level totals with county-level aggregates.
+
+```{r}
+# Aggregate county CVAP to state
+county_cvap_agg_2020 <- county_data_2020 |>
+  group_by(state) |>
+  summarize(county_cvap = sum(cvap, na.rm = TRUE),
+            .groups = 'drop')
+
+# Compare with direct state-level CVAP
+cvap_comparison_2020 <- county_cvap_agg_2020 |>
+  full_join(cvap_2020, by = "state") |>
+  mutate(cvap_diff = abs(cvap - county_cvap))
+
+cat("2020 CVAP Discrepancies (> 1000):\n")
+cvap_comparison_2020 |>
+  filter(cvap_diff > 1000 | is.na(cvap) | is.na(county_cvap)) |>
+  select(state, cvap, county_cvap, cvap_diff) |>
+  arrange(desc(cvap_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with CVAP discrepancies > 1000:", 
+    sum(cvap_comparison_2020$cvap_diff > 1000, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_cvap):", 
+    sum(is.na(cvap_comparison_2020$county_cvap)), "\n")
+
+cat("States missing from state data (NA cvap):", 
+    sum(is.na(cvap_comparison_2020$cvap)), "\n")
+```
+
+## 2024
+
+If the 2020-2024 CVAP data are not downloaded, we download and unzip them.
+
+```{r}
+cvap_zip_2024 <- here::here("21_political-participation", 
+                            "data",
+                            "CVAP_2020-2024_ACS_csv_files.zip")
+
+cvap_data_2024 <- here::here("21_political-participation", 
+                             "data",
+                             "CVAP_2020-2024_ACS_csv_files")
+
+if (!file.exists(cvap_data_2024)) {
+
+  download.file(url = "https://www2.census.gov/programs-surveys/decennial/rdo/datasets/2024/2024-cvap/CVAP_2020-2024_ACS_csv_files.zip",
+                destfile = cvap_zip_2024)
+
+  unzip(zipfile = cvap_zip_2024,
+        exdir = cvap_data_2024)
+
+  file.remove(cvap_zip_2024)
+
+}
+```
+
+Load and clean the 2024 state-level CVAP data:
+
+```{r}
+cvap_2024 <- read_csv(here::here("21_political-participation", 
+                                 "data",
+                                 "CVAP_2020-2024_ACS_csv_files", 
+                                 "State.csv"))
+
+cvap_2024 <- cvap_2024 |>
+  tidylog::filter(lntitle == "Total") |>
+  select(-lntitle, -lnnumber)
+
+cvap_2024 <- cvap_2024 |>
+  mutate(state = str_sub(string = geoid, start = 10, end = 11)) |>
+  tidylog::filter(state != "72") |>
+  select(state,
+         cvap = cvap_est,
+         cvap_moe)
+```
+
+Validate 2024 CVAP by comparing state-level totals with county-level aggregates.
+
+```{r}
+# Aggregate county CVAP to state
+county_cvap_agg_2024 <- county_data_2024 |>
+  group_by(state) |>
+  summarize(county_cvap = sum(cvap, na.rm = TRUE),
+            .groups = 'drop')
+
+# Compare with direct state-level CVAP
+cvap_comparison_2024 <- county_cvap_agg_2024 |>
+  full_join(cvap_2024, by = "state") |>
+  mutate(cvap_diff = abs(cvap - county_cvap))
+
+cat("2024 CVAP Discrepancies (> 1000):\n")
+cvap_comparison_2024 |>
+  filter(cvap_diff > 1000 | is.na(cvap) | is.na(county_cvap)) |>
+  select(state, cvap, county_cvap, cvap_diff) |>
+  arrange(desc(cvap_diff)) |>
+  print(n = Inf)
+
+cat("\nStates with CVAP discrepancies > 1000:", 
+    sum(cvap_comparison_2024$cvap_diff > 1000, na.rm = TRUE), "\n")
+
+cat("\nStates missing from county data (NA county_cvap):", 
+    sum(is.na(cvap_comparison_2024$county_cvap)), "\n")
+
+cat("States missing from state data (NA cvap):", 
+    sum(is.na(cvap_comparison_2024$cvap)), "\n")
+```
+
+:::
+
+## 3. Combine and calculate turnout
+
+### State-level turnout
+
+We combine the voting data with CVAP for each year and calculate voter turnout.
+
+::: {.panel-tabset}
+
+## 2016
+
+Combine 2016 MIT voting data with 2012-2016 CVAP data.
+
+```{r}
+joined_data_2016 <- mit_2016 |>
+  group_by(state_po, FIPS) |>
+  summarize(votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  left_join(cvap_2016, by = c("FIPS" = "state"))
+
+anti_join(cvap_2016, mit_2016 |> distinct(FIPS), by = c("state" = "FIPS")) |>
+  print(n = Inf)
+```
+
+Calculate turnout and the standard error for the CVAP estimate.
+
+```{r}
+joined_data_2016 <- joined_data_2016 |>
+  mutate(
+    share_election_turnout = votes / cvap,
+    cvap_se = cvap_moe / 1.645
+  ) |>
+  mutate(cv = cvap_se / cvap)
+```
+
+Check if turnout values exceed 1, and if so, set them to 1 and flag them. 
+
+```{r}
+joined_data_2016 |>
+  filter(votes > cvap)
+
+joined_data_2016 <- joined_data_2016 |>
+  mutate(share_election_turnout_capped = share_election_turnout > 1,
+         share_election_turnout = if_else(condition = share_election_turnout > 1, true = 1, false = share_election_turnout))
+```
+
+No turnout values exceed 1 in the 2016 data.
+
+Verify turnout is bounded between 0 and 1.
+
+```{r}
+stopifnot(max(joined_data_2016$share_election_turnout, na.rm = TRUE) <= 1)
+stopifnot(min(joined_data_2016$share_election_turnout, na.rm = TRUE) >= 0)
+```
+
+Visualize the relationship between votes and turnout, and between CVAP and turnout.
+
+```{r}
+joined_data_2016 |>
+  ggplot(aes(votes, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between Turnout and Votes")
+
+joined_data_2016 |>
+  ggplot(aes(cvap, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between CVAP and Turnout")
+```
+
+## 2020
+
+Combine 2020 MIT voting data with 2016-2020 CVAP data.
+
+```{r}
+joined_data_2020 <- mit_2020 |>
+  group_by(state_po, FIPS) |>
+  summarize(votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  left_join(cvap_2020, by = c("FIPS" = "state"))
+
+anti_join(cvap_2020, mit_2020 |> distinct(FIPS), by = c("state" = "FIPS")) |>
+  print(n = Inf)
+```
+
+Calculate turnout and the standard error for the CVAP estimate.
+
+```{r}
+joined_data_2020 <- joined_data_2020 |>
+  mutate(
+    share_election_turnout = votes / cvap,
+    cvap_se = cvap_moe / 1.645
+  ) |>
+  mutate(cv = cvap_se / cvap)
+```
+
+Check if turnout values exceed 1, and if so, set them to 1 and flag them. 
+
+```{r}
+joined_data_2020 |>
+  filter(votes > cvap)
+
+joined_data_2020 <- joined_data_2020 |>
+  mutate(share_election_turnout_capped = share_election_turnout > 1,
+         share_election_turnout = if_else(condition = share_election_turnout > 1, true = 1, false = share_election_turnout))
+```
+
+No turnout values exceed 1 in the 2020 data.
+
+Verify turnout is bounded between 0 and 1.
+
+```{r}
+stopifnot(max(joined_data_2020$share_election_turnout, na.rm = TRUE) <= 1)
+stopifnot(min(joined_data_2020$share_election_turnout, na.rm = TRUE) >= 0)
+```
+
+Visualize the relationship between votes and turnout, and between CVAP and turnout.
+
+```{r}
+joined_data_2020 |>
+  ggplot(aes(votes, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between Turnout and Votes")
+
+joined_data_2020 |>
+  ggplot(aes(cvap, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between CVAP and Turnout")
+```
+
+## 2024
+
+Combine 2024 MIT voting data with 2020-2024 CVAP data.
+
+```{r}
+joined_data_2024 <- mit_2024 |>
+  group_by(state_po, FIPS) |>
+  summarize(votes = max(totalvotes, na.rm = TRUE), .groups = 'drop') |>
+  left_join(cvap_2024, by = c("FIPS" = "state"))
+
+anti_join(cvap_2024, mit_2024 |> distinct(FIPS), by = c("state" = "FIPS")) |>
+  print(n = Inf)
+```
+
+Calculate turnout and the standard error for the CVAP estimate.
+
+```{r}
+joined_data_2024 <- joined_data_2024 |>
+  mutate(
+    share_election_turnout = votes / cvap,
+    cvap_se = cvap_moe / 1.645
+  ) |>
+  mutate(cv = cvap_se / cvap)
+```
+
+Check if turnout values exceed 1, and if so, set them to 1 and flag them. 
+
+```{r}
+joined_data_2024 |>
+  filter(votes > cvap)
+
+joined_data_2024 <- joined_data_2024 |>
+  mutate(share_election_turnout_capped = share_election_turnout > 1,
+         share_election_turnout = if_else(condition = share_election_turnout > 1, true = 1, false = share_election_turnout))
+```
+
+No turnout values exceed 1 in the 2024 data.
+
+Verify turnout is bounded between 0 and 1.
+
+```{r}
+stopifnot(max(joined_data_2024$share_election_turnout, na.rm = TRUE) <= 1)
+stopifnot(min(joined_data_2024$share_election_turnout, na.rm = TRUE) >= 0)
+```
+
+Visualize the relationship between votes and turnout, and between CVAP and turnout.
+
+```{r}
+joined_data_2024 |>
+  ggplot(aes(votes, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between Turnout and Votes")
+
+joined_data_2024 |>
+  ggplot(aes(cvap, share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10() +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "There Isn't Much Relationship Between CVAP and Turnout")
+```
+
+:::
+
+### National turnout
+
+Calculate national turnout by aggregating state-level votes and CVAP.
+
+```{r}
+# 2016 National totals
+national_2016 <- joined_data_2016 |>
+  filter(!is.na(cvap)) |>
+  summarize(votes_total = sum(votes, na.rm = TRUE),
+            cvap_total = sum(cvap, na.rm = TRUE)) |>
+  mutate(year = 2016,
+         state = "00",
+         share_election_turnout = votes_total / cvap_total,
+         share_election_turnout_quality = NA_real_)
+
+# 2020 National totals
+national_2020 <- joined_data_2020 |>
+  filter(!is.na(cvap)) |>
+  summarize(votes_total = sum(votes, na.rm = TRUE),
+            cvap_total = sum(cvap, na.rm = TRUE)) |>
+  mutate(year = 2020,
+         state = "00",
+         share_election_turnout = votes_total / cvap_total,
+         share_election_turnout_quality = NA_real_)
+
+# 2024 National totals
+national_2024 <- joined_data_2024 |>
+  filter(!is.na(cvap)) |>
+  summarize(votes_total = sum(votes, na.rm = TRUE),
+            cvap_total = sum(cvap, na.rm = TRUE)) |>
+  mutate(year = 2024,
+         state = "00",
+         share_election_turnout = votes_total / cvap_total,
+         share_election_turnout_quality = NA_real_)
+
+# Combine national summaries
+national_totals <- bind_rows(national_2016, national_2020, national_2024) |>
+  select(year, state, share_election_turnout, share_election_turnout_quality)
+
+cat("2016 National Turnout:", round(national_2016$share_election_turnout, 4), "\n")
+cat("2020 National Turnout:", round(national_2020$share_election_turnout, 4), "\n")
+cat("2024 National Turnout:", round(national_2024$share_election_turnout, 4), "\n")
+```
+
+
+## 4. Quality flags
+
+We flag cases with high and very high coefficients of variation in the denominator. 
+
+* `1` No issue
+* `2` CV >= 0.05
+* `3` CV >= 0.15
+
+There isn't much consensus on critical values for coefficients of variation. We use `0.15` because it is mentioned [A Compass for Understanding and Using American Community Survey Data](https://www.census.gov/content/dam/Census/library/publications/2009/acs/ACSstateLocal.pdf).
+
+>  While there is no hard-and-fast rule, for the purposes of this handbook, estimates with CVs of more than 15 percent are considered cause for caution when interpreting patterns in the data.
+
+If anything, a stricter threshold is necessary because the estimates are used in denominators. Thus, we use `0.05` for a `2`. 
+
+::: {.panel-tabset}
+
+## 2016
+
+Add quality flags based on coefficient of variation.
+
+```{r}
+joined_data_2016 <- joined_data_2016 |>
+  mutate(
+    share_election_turnout_quality = case_when(
+      is.na(share_election_turnout) ~ NA_real_,
+      is.na(cv) ~ NA_real_,
+      cv >= 0.15 ~ 3,
+      cv >= 0.05 ~ 2,
+      TRUE ~ 1
+    )
+  )
+```
+
+Missouri has inherent issues with their voting reporting data. Manually update the quality to reflect poor quality.
+
+```{r}
+joined_data_2016 <- joined_data_2016 |> 
+  mutate(
+    share_election_turnout_quality = ifelse(
+      FIPS %in% c("29"),
+      pmax(2, share_election_turnout_quality),
+      share_election_turnout_quality
+    )
+  )
+
+count(joined_data_2016, share_election_turnout_quality)
+```
+
+```{r}
+joined_data_2016 |>
+  ggplot(aes(factor(share_election_turnout_quality), share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "States Show No Consistent Turnout Gap, 2016")
+```
+
+## 2020
+
+Add quality flags based on coefficient of variation.
+
+```{r}
+joined_data_2020 <- joined_data_2020 |>
+  mutate(
+    share_election_turnout_quality = case_when(
+      is.na(share_election_turnout) ~ NA_real_,
+      is.na(cv) ~ NA_real_,
+      cv >= 0.15 ~ 3,
+      cv >= 0.05 ~ 2,
+      TRUE ~ 1
+    )
+  )
+```
+
+Missouri has inherent issues with their voting reporting data. Manually update the quality to reflect poor quality.
+
+```{r}
+joined_data_2020 <- joined_data_2020 |> 
+  mutate(
+    share_election_turnout_quality = ifelse(
+      FIPS %in% c("29"), 
+      pmax(2, share_election_turnout_quality),
+      share_election_turnout_quality
+    )
+  )
+
+count(joined_data_2020, share_election_turnout_quality)
+```
+
+```{r}
+joined_data_2020 |>
+  ggplot(aes(factor(share_election_turnout_quality), share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "States Show No Consistent Turnout Gap, 2020")
+```
+
+## 2024
+
+Add quality flags based on coefficient of variation.
+
+```{r}
+joined_data_2024 <- joined_data_2024 |>
+  mutate(
+    share_election_turnout_quality = case_when(
+      is.na(share_election_turnout) ~ NA_real_,
+      is.na(cv) ~ NA_real_,
+      cv >= 0.15 ~ 3,
+      cv >= 0.05 ~ 2,
+      TRUE ~ 1
+    )
+  )
+```
+
+Missouri has inherent issues with their voting reporting data. Manually update the quality to reflect poor quality.
+
+```{r}
+joined_data_2024 <- joined_data_2024 |> 
+  mutate(
+    share_election_turnout_quality = ifelse(
+      FIPS == "29",
+      pmax(2, share_election_turnout_quality),
+      share_election_turnout_quality
+    )
+  )
+
+count(joined_data_2024, share_election_turnout_quality)
+```
+
+```{r}
+joined_data_2024 |>
+  ggplot(aes(factor(share_election_turnout_quality), share_election_turnout)) +
+  geom_point(alpha = 0.3) +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  scatter_grid() +
+  labs(title = "States Show No Consistent Turnout Gap, 2024")
+```
+
+:::
+
+
+## 5. Save the data
+
+Combine state and national data for each year.
+
+```{r}
+# 2016 state + national
+states_national_2016 <- bind_rows(
+  joined_data_2016 |>
+    mutate(year = 2016) |>
+    select(year, state = FIPS, share_election_turnout, share_election_turnout_quality),
+  national_totals |> filter(year == 2016)
+) |>
+  arrange(state)
+
+# 2020 state + national
+states_national_2020 <- bind_rows(
+  joined_data_2020 |>
+    mutate(year = 2020) |>
+    select(year, state = FIPS, share_election_turnout, share_election_turnout_quality),
+  national_totals |> filter(year == 2020)
+) |>
+  arrange(state)
+
+# 2024 state + national
+states_national_2024 <- bind_rows(
+  joined_data_2024 |>
+    mutate(year = 2024) |>
+    select(year, state = FIPS, share_election_turnout, share_election_turnout_quality),
+  national_totals |> filter(year == 2024)
+) |>
+  arrange(state)
+
+# Check for missing values
+cat("2016 Missing values by column:\n")
+states_national_2016 |>
+  map_dbl(~sum(is.na(.x))) |>
+  print()
+
+cat("\n2020 Missing values by column:\n")
+states_national_2020 |>
+  map_dbl(~sum(is.na(.x))) |>
+  print()
+
+cat("\n2024 Missing values by column:\n")
+states_national_2024 |>
+  map_dbl(~sum(is.na(.x))) |>
+  print()
+```
+
+Save state-level data files by year.
+
+```{r}
+# Save 2016 state + national data
+states_national_2016 |>
+  write_csv(here::here("21_political-participation",
+                       "data",
+                       "final",
+                       "voter-turnout-state-2016.csv"))
+
+# Save 2020 state + national data
+states_national_2020 |>
+  write_csv(here::here("21_political-participation",
+                       "data",
+                       "final",
+                       "voter-turnout-state-2020.csv"))
+
+# Save 2024 state + national data
+states_national_2024 |>
+  write_csv(here::here("21_political-participation",
+                       "data",
+                       "final",
+                       "voter-turnout-state-2024.csv"))
+
+cat("State-level data saved successfully:\n")
+cat("- voter-turnout-state-2016.csv (51 states + national)\n")
+cat("- voter-turnout-state-2020.csv (51 states + national)\n")
+cat("- voter-turnout-state-2024.csv (51 states + national)\n")
+```
+
+## Benchmark Against Past Data
+
+### Compare turnout with 2020
+
+```{r}
+# Load 2020 state data
+turnout_2020 <- read_csv(here::here("21_political-participation",
+                                     "data",
+                                     "final",
+                                     "voter-turnout-state-2020.csv"),
+                         col_types = cols(state = col_character()))
+
+# Combine 2024 and 2020 state data
+turnout_2024_vs_2020 <- left_join(
+  states_national_2024 |> filter(state != "00") |> select(state, share_election_turnout, share_election_turnout_quality),
+  turnout_2020 |> filter(state != "00") |> select(state, share_election_turnout, share_election_turnout_quality),
+  by = "state",
+  suffix = c("_2024", "_2020")
+)
+
+turnout_2024_vs_2020 <- turnout_2024_vs_2020 |>
+  left_join(expected_states |> select(FIPS, state_po), by = c("state" = "FIPS")) |>
+  mutate(change = share_election_turnout_2024 - share_election_turnout_2020)
+
+turnout_2024_vs_2020 |>
+  ggplot(aes(share_election_turnout_2024, share_election_turnout_2020)) +
+  geom_abline() +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "State voter turnout: 2024 vs 2020",
+    subtitle = "Most voter turnouts decreased modestly",
+    x = "2024 Turnout",
+    y = "2020 Turnout"
+  ) +
+  coord_equal() +
+  scatter_grid()
+
+turnout_2024_vs_2020 |>
+  arrange(desc(abs(change))) |>
+  select(state_po, share_election_turnout_2024, share_election_turnout_2020, change) |>
+  head(15)
+```
+
+### Compare turnout with 2016
+
+```{r}
+# Load 2016 state data
+turnout_2016 <- read_csv(here::here("21_political-participation",
+                                     "data",
+                                     "final",
+                                     "voter-turnout-state-2016.csv"),
+                         col_types = cols(state = col_character()))
+
+# Combine 2024 and 2016 state data
+turnout_2024_vs_2016 <- left_join(
+  states_national_2024 |> filter(state != "00") |> select(state, share_election_turnout, share_election_turnout_quality),
+  turnout_2016 |> filter(state != "00") |> select(state, share_election_turnout, share_election_turnout_quality),
+  by = "state",
+  suffix = c("_2024", "_2016")
+)
+
+turnout_2024_vs_2016 <- turnout_2024_vs_2016 |>
+  left_join(expected_states |> select(FIPS, state_po), by = c("state" = "FIPS")) |>
+  mutate(change = share_election_turnout_2024 - share_election_turnout_2016)
+
+turnout_2024_vs_2016 |>
+  ggplot(aes(share_election_turnout_2024, share_election_turnout_2016)) +
+  geom_abline() +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "State voter turnout: 2024 vs 2016",
+    subtitle = "Most voter turnouts increased modestly",
+    x = "2024 Turnout",
+    y = "2016 Turnout"
+  ) +
+  coord_equal() +
+  scatter_grid()
+
+turnout_2024_vs_2016 |>
+  arrange(desc(abs(change))) |>
+  select(state_po, share_election_turnout_2024, share_election_turnout_2016, change) |>
+  head(15)
+```
+
+### Multiple Years Comparison
+
+```{r}
+# Combine all three years of state data
+turnout_longitudinal <- bind_rows(
+  states_national_2016 |> mutate(year = 2016),
+  states_national_2020 |> mutate(year = 2020),
+  states_national_2024 |> mutate(year = 2024)
+)
+
+turnout_longitudinal <- turnout_longitudinal |>
+  filter(state != "00") |>
+  left_join(expected_states, by = c("state" = "FIPS")) |>
+  group_by(state) |>
+  mutate(turnout_variation = max(share_election_turnout, na.rm = TRUE) - min(share_election_turnout, na.rm = TRUE)) |>
+  ungroup()
+
+# Plot variation in turnout across years by state
+turnout_longitudinal |>
+  ggplot(aes(share_election_turnout_quality, turnout_variation)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "State turnout variation across 2016, 2020, 2024",
+    x = "Data Quality Flag",
+    y = "Turnout Variation (max − min turnout)"
+  )
+```
+
+### Compare data quality across years
+
+```{r}
+turnout_longitudinal |>
+  select(year, state, share_election_turnout_quality) |>
+  pivot_wider(
+    id_cols = state,
+    names_from = year,
+    values_from = share_election_turnout_quality,
+    names_prefix = "quality_"
+  ) |>
+  count(quality_2016, quality_2020, quality_2024)
+```
+
